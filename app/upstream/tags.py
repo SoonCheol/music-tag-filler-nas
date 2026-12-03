@@ -27,8 +27,9 @@ from mutagen.mp3 import MP3
 from mutagen.mp4 import MP4, MP4Cover, MP4FreeForm
 from mutagen.ogg import OggPage
 from mutagen.oggvorbis import OggVorbis
+from mutagen.oggopus import OggOpus
 
-FORMATS = {".mp3": "MP3", ".flac": "FLAC", ".m4a": "M4A", ".ogg": "OGG"}
+FORMATS = {".mp3": "MP3", ".flac": "FLAC", ".m4a": "M4A", ".ogg": "OGG", ".opus": "OPUS"}
 SUPPORTED_EXTS = tuple(FORMATS)
 FIELDS = ("title", "artist", "album", "album_artist", "year", "track", "genre")
 BACKUP_SUFFIX = ".tagbak.json"
@@ -177,7 +178,14 @@ def _open(path: str):
             return fmt, FLAC(path)
         if fmt == "M4A":
             return fmt, MP4(path)
-        return fmt, OggVorbis(path)
+        try:
+            with open(path, "rb") as stream:
+                codec = _ogg_codec(stream)
+        except ValueError as exc:
+            raise UnsupportedFile(f"{path}: {exc}") from exc
+        if fmt == "OPUS" and codec != "OPUS":
+            raise UnsupportedFile(f"{path}: not Ogg Opus")
+        return ("OPUS", OggOpus(path)) if codec == "OPUS" else ("OGG", OggVorbis(path))
     except PermissionError as exc:
         raise FileLocked(path) from exc
     except mutagen.MutagenError as exc:
@@ -206,7 +214,7 @@ def read_file(path: str) -> FileInfo:
     info = audio.info
     length = float(getattr(info, "length", 0.0) or 0.0)
     bitrate = int(round((getattr(info, "bitrate", 0) or 0) / 1000))
-    rate = int(getattr(info, "sample_rate", 0) or 0)
+    rate = 48000 if fmt == "OPUS" else int(getattr(info, "sample_rate", 0) or 0)
     if fmt == "MP3":
         tags, cover, mime = _read_id3(audio.tags)
     elif fmt == "FLAC":
@@ -647,7 +655,7 @@ def _write_flac(flac: FLAC, tags: Tags, cover: bytes | None, mime: str, ids: Ids
     flac.save()
 
 
-def _write_ogg(ogg: OggVorbis, tags: Tags, cover: bytes | None, mime: str, ids: Ids | None = None,
+def _write_ogg(ogg: OggVorbis | OggOpus, tags: Tags, cover: bytes | None, mime: str, ids: Ids | None = None,
                replace_ids: bool = False, lyrics: str | None = None, fields: set[str] | None = None) -> None:
     if ogg.tags is None:
         ogg.add_tags()
@@ -896,7 +904,7 @@ def _remove_cover(path: str) -> None:
     elif fmt == "M4A" and audio.tags is not None and "covr" in audio.tags:
         del audio.tags["covr"]
         audio.save()
-    elif fmt == "OGG" and audio.tags is not None and "metadata_block_picture" in audio.tags:
+    elif fmt in ("OGG", "OPUS") and audio.tags is not None and "metadata_block_picture" in audio.tags:
         del audio.tags["metadata_block_picture"]
         audio.save()
 
@@ -944,14 +952,24 @@ def _layout(raw: bytes, fmt: str) -> tuple[int, int, dict]:
             raise ValueError("need exactly one mdat")
         _, start, header_len, end = mdats[0]
         return start + header_len, end, {}
-    if fmt == "OGG":
+    if fmt in ("OGG", "OPUS"):
+        try:
+            codec = _ogg_codec(io.BytesIO(raw))
+        except mutagen.MutagenError as exc:
+            raise ValueError("invalid Ogg identification page") from exc
+        if codec == "OPUS":
+            return _opus_layout(raw)
+        if fmt == "OPUS":
+            raise ValueError("not Ogg Opus")
         head_end, next_seq = _ogg_header_end(raw)
         return head_end, len(raw), {"ogg_first_seq": next_seq}
     raise ValueError(fmt)
 
 
 def _audio_bytes(current: bytes, fmt: str, layout: dict) -> bytes | None:
-    head_end, tail_start, _ = _layout(current, fmt)
+    head_end, tail_start, current_layout = _layout(current, fmt)
+    if "opus_head" in layout or "opus_head" in current_layout:
+        return _opus_audio_bytes(current, head_end, layout, current_layout)
     audio = current[head_end:tail_start]
     if fmt != "OGG":
         return audio
@@ -1006,6 +1024,89 @@ def _top_atoms(raw: bytes) -> list[tuple[bytes, int, int, int]]:
     if pos != n:
         raise ValueError("trailing bytes")
     return atoms
+
+
+def _ogg_codec(fileobj) -> str:
+    """Recognize the identification packet, not the filename or a comment."""
+    try:
+        first = OggPage(fileobj)
+    except EOFError as exc:
+        raise ValueError("missing Ogg identification page") from exc
+    if not first.first or first.continued or not first.packets:
+        raise ValueError("invalid Ogg identification page")
+    packet = first.packets[0]
+    if packet.startswith(b"OpusHead"):
+        return "OPUS"
+    if packet.startswith(b"\x01vorbis"):
+        return "OGG"
+    raise ValueError("unsupported Ogg codec")
+
+
+def _opus_page(fileobj, raw):
+    try:
+        page = OggPage(fileobj)
+    except mutagen.MutagenError as exc:
+        raise ValueError("invalid Opus page") from exc
+    if not page.packets or page.write() != raw[page.offset:fileobj.tell()]:
+        raise ValueError("invalid Opus page or CRC")
+    return page
+
+
+def _opus_layout(raw: bytes) -> tuple[int, int, dict]:
+    """Only single-stream Ogg Opus with separated, intact header pages."""
+    fileobj = io.BytesIO(raw)
+    try:
+        head = _opus_page(fileobj, raw)
+        if (not head.first or head.last or head.continued or not head.complete
+                or head.sequence != 0 or head.position != 0 or len(head.packets) != 1
+                or not head.packets[0].startswith(b"OpusHead") or len(head.packets[0]) < 19):
+            raise ValueError("invalid OpusHead page")
+        seq = 1
+        while True:
+            page = _opus_page(fileobj, raw)
+            if (page.serial != head.serial or page.sequence != seq or page.first or page.last
+                    or page.continued != (seq > 1) or len(page.packets) != 1):
+                raise ValueError("invalid or mixed OpusTags page")
+            if seq == 1 and not page.packets[0].startswith(b"OpusTags"):
+                raise ValueError("missing OpusTags packet")
+            if page.position != (0 if page.complete else -1):
+                raise ValueError("invalid OpusTags granule position")
+            seq += 1
+            if page.complete:
+                break
+        if fileobj.tell() == len(raw):
+            raise ValueError("missing Opus audio pages")
+        return fileobj.tell(), len(raw), {"ogg_first_seq": seq,
+                "opus_head": head.packets[0].hex(), "opus_serial": head.serial}
+    except EOFError as exc:
+        raise ValueError("truncated Opus headers") from exc
+
+
+def _opus_audio_bytes(current: bytes, head_end: int, original_layout: dict, current_layout: dict) -> bytes:
+    if (original_layout.get("opus_head") != current_layout.get("opus_head")
+            or original_layout.get("opus_serial") != current_layout.get("opus_serial")):
+        raise ValueError("Opus identification packet or stream changed")
+    fileobj = io.BytesIO(current)
+    fileobj.seek(head_end)
+    out = io.BytesIO()
+    seq = current_layout["ogg_first_seq"]
+    normalized = original_layout["ogg_first_seq"]
+    continued = False
+    eos = False
+    while fileobj.tell() < len(current):
+        page = _opus_page(fileobj, current)
+        if (eos or page.first or page.serial != current_layout["opus_serial"]
+                or page.sequence != seq or page.continued != continued):
+            raise ValueError("chained, multiplexed or invalid Opus audio stream")
+        eos = page.last
+        continued = not page.complete
+        seq += 1
+        page.sequence = normalized
+        normalized += 1
+        out.write(page.write())
+    if not eos or continued:
+        raise ValueError("incomplete Opus audio stream")
+    return out.getvalue()
 
 
 def _ogg_header_end(raw: bytes) -> tuple[int, int]:

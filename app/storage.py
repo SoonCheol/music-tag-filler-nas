@@ -84,7 +84,7 @@ def resolve_music(root, relative):
     if path.is_symlink() or not path.resolve().is_relative_to(root) or not path.is_file():
         raise StorageError("유효한 음악 파일이 아닙니다")
     if tags.format_of(str(path)) is None:
-        raise StorageError("안전한 저장/복원을 지원하지 않는 형식입니다 (MP3/FLAC/M4A/OGG만 지원)")
+        raise StorageError("안전한 저장/복원을 지원하지 않는 형식입니다 (MP3/FLAC/M4A/OGG/OPUS 지원)")
     return path
 
 
@@ -354,8 +354,13 @@ def _save_locked(path, root, backup_root, values, fields, only_empty, expected,
                 raise StorageError("기존 가사가 변경되어 저장을 차단했습니다")
             raw = path.read_bytes()
             fmt = tags.format_of(str(path))
-            _, _, layout = tags._layout(raw, fmt)
-            if tags._audio_bytes(stage.read_bytes(), fmt, layout) != tags._audio_bytes(raw, fmt, layout):
+            try:
+                _, _, layout = tags._layout(raw, fmt)
+                expected_audio = tags._audio_bytes(raw, fmt, layout)
+                actual_audio = tags._audio_bytes(stage.read_bytes(), fmt, layout)
+            except (ValueError, EOFError) as exc:
+                raise StorageError("오디오 구조 무결성 검사 실패: 원본을 변경하지 않았습니다") from exc
+            if expected_audio is None or actual_audio != expected_audio:
                 raise StorageError("오디오 무결성 검증 실패")
             if revision(path) != expected:
                 raise StorageError("저장 도중 원본이 변경되었습니다")
@@ -451,8 +456,13 @@ def restore(path, root, backup_root, expected):
     if digest(original) != manifest["sha256"]:
         raise StorageError("복원 직전 원본 백업 검증 실패")
     fmt = tags.format_of(str(path))
-    _, _, layout = tags._layout(original, fmt)
-    if tags._audio_bytes(path.read_bytes(), fmt, layout) != tags._audio_bytes(original, fmt, layout):
+    try:
+        _, _, layout = tags._layout(original, fmt)
+        expected_audio = tags._audio_bytes(original, fmt, layout)
+        actual_audio = tags._audio_bytes(path.read_bytes(), fmt, layout)
+    except (ValueError, EOFError) as exc:
+        raise StorageError("오디오 구조 무결성 검사 실패: 복원을 차단했습니다") from exc
+    if expected_audio is None or actual_audio != expected_audio:
         raise StorageError("오디오 본문이 원본 백업과 다릅니다. 다른 음악 파일로 교체되었을 수 있어 복원을 차단했습니다")
     if revision(path) != expected:
         raise StorageError("복원 도중 파일이 변경되었습니다")

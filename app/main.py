@@ -11,12 +11,15 @@ import mutagen
 from functools import wraps
 from collections import OrderedDict
 import io
+import base64
+import binascii
 import inspect
 import hmac
 from pydantic import BaseModel, Field
 from .request_models import (
     ScanRequest, DeleteJobsRequest, SaveItem, SaveRequest, LyricsSearchRequest,
     RevertRequest, SearchRequest, RenameRequest, CandidateLyricsRequest, MaSearchRequest,
+    MobileTrackRead, MobileTrackRefresh, MobileTrackSave, MOBILE_ID_KEYS, MOBILE_COVER_LIMIT,
 )
 from . import storage, search_service, job_service, preferences, rename_service, job_store, scan_service, lyrics_service
 from .lyrics_service import lyric_response
@@ -554,7 +557,7 @@ def put_preferences(value: preferences.Preferences):
 @app.get("/api/diagnostics")
 def diagnostics(check_network: bool = False):
     return {"job_store_error": job_store_error, "capabilities": capabilities(),
-            "supported_formats": ["MP3", "FLAC", "M4A", "OGG"],
+            "supported_formats": ["MP3", "FLAC", "M4A", "OGG", "OPUS"],
             "network_reachable": search_service.net.online() if check_network else None,
             "cancellation": "HTTP 응답/지문 실행은 제한 시간까지 기다릴 수 있습니다"}
 
@@ -1038,7 +1041,7 @@ def stream_audio(path: str, request: Request):
                "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"}
     if status == 206:
         headers["Content-Range"] = f"bytes {start}-{end}/{size}"
-    media_type = {".mp3": "audio/mpeg", ".flac": "audio/flac", ".m4a": "audio/mp4", ".ogg": "audio/ogg"}[target.suffix.lower()]
+    media_type = {".mp3": "audio/mpeg", ".flac": "audio/flac", ".m4a": "audio/mp4", ".ogg": "audio/ogg", ".opus": "audio/ogg; codecs=opus"}[target.suffix.lower()]
     if request.method == "HEAD":
         source.close()
         return Response(status_code=status, headers=headers, media_type=media_type)
@@ -1056,6 +1059,172 @@ def stream_audio(path: str, request: Request):
         finally:
             source.close()
     return StreamingResponse(chunks(), status_code=status, headers=headers, media_type=media_type, background=BackgroundTask(source.close))
+
+
+def _mobile_settings(request):
+    token = os.getenv('MOBILE_TAG_API_TOKEN', '').strip()
+    url = os.getenv('MA_API_URL', '').rstrip('/')
+    ma_token = os.getenv('MA_API_TOKEN', '').strip()
+    provider = os.getenv('MOBILE_TAG_PROVIDER_INSTANCE', '').strip()
+    if not token or not ma_token or not provider or not re.fullmatch(r'https?://[^/\s@?#]+', url):
+        raise HTTPException(503, '모바일 태그 편집 서버 설정이 필요합니다')
+    if not hmac.compare_digest(request.headers.get('authorization', '').encode(), ('Bearer ' + token).encode()):
+        raise HTTPException(401, '모바일 태그 편집 인증 실패')
+    return url, ma_token, provider
+
+
+def _mobile_ma_call(settings, command, args, timeout=20):
+    url, token, _ = settings
+    try:
+        result = requests.post(url + '/api', json={'message_id': uuid.uuid4().hex,
+                               'command': command, 'args': args},
+                               headers={'Authorization': 'Bearer ' + token},
+                               timeout=timeout, allow_redirects=False)
+        if result.status_code != 200:
+            raise ValueError('MA HTTP error')
+        packet = result.json()
+        # MA 2.10.6 returns the command result directly.
+        if packet is None:
+            return None
+        if not isinstance(packet, dict) or packet.get('error') or packet.get('error_code'):
+            raise ValueError('MA response error')
+        return packet
+    except (requests.RequestException, ValueError) as exc:
+        raise HTTPException(502, 'MA 서버 요청 실패') from exc
+
+
+def _mobile_mapping(track, payload, settings):
+    if not isinstance(track, dict) or track.get('provider') != 'library' or track.get('media_type') != 'track':
+        raise HTTPException(409, 'MA 라이브러리 곡이 아닙니다')
+    mappings = track.get('provider_mappings')
+    if not isinstance(mappings, list) or len(mappings) != 1 or not isinstance(mappings[0], dict):
+        raise HTTPException(409, '공급자가 하나인 로컬 곡만 편집할 수 있습니다')
+    mapping = mappings[0]
+    if (payload.provider_instance != settings[2] or mapping.get('provider_instance') != settings[2]
+            or mapping.get('provider_domain') != 'filesystem_local' or mapping.get('available') is not True
+            or mapping.get('item_id') != payload.provider_item_id):
+        raise HTTPException(409, 'MA 원본 파일 식별자가 일치하지 않습니다')
+    library_uri = track.get('uri')
+    if not isinstance(library_uri, str) or not library_uri.startswith('library://track/'):
+        raise HTTPException(409, 'MA 라이브러리 URI를 확인할 수 없습니다')
+    if getattr(payload, 'library_uri', library_uri) != library_uri:
+        raise HTTPException(409, 'MA 라이브러리 곡이 변경되었습니다')
+    return library_uri
+
+
+def _mobile_target(payload, settings):
+    if payload.provider_instance != settings[2]:
+        raise HTTPException(409, '등록된 로컬 공급자가 아닙니다')
+    track = _mobile_ma_call(settings, 'music/get_library_item', {
+        'media_type': 'track', 'item_id': payload.provider_item_id,
+        'provider_instance_id_or_domain': payload.provider_instance,
+    })
+    library_uri = _mobile_mapping(track, payload, settings)
+    target = storage.resolve_music(MUSIC_ROOT, payload.provider_item_id)
+    return target, library_uri
+
+
+def _mobile_read_locked(target, library_uri):
+    before = storage.revision(target)
+    info = original_tags.read_file(str(target))
+    size = target.stat().st_size
+    if storage.revision(target) != before:
+        raise storage.StorageError('파일이 변경되었습니다. 다시 불러오세요')
+    return {'library_uri': library_uri, 'revision': before, 'filename': target.name,
+            'size': size, 'format': info.fmt, 'duration': info.length,
+            'sample_rate': info.sample_rate, 'bitrate': info.bitrate,
+            'values': {key: getattr(info.tags, attr) for key, attr in storage.FIELDS.items()},
+            'lyrics': info.lyrics, 'has_synced': bool(info.synced),
+            'ids': {k: v for k, v in info.ids.as_dict().items() if k in MOBILE_ID_KEYS},
+            'has_cover': bool(info.cover),
+            'cover_base64': base64.b64encode(info.cover).decode('ascii') if info.cover and len(info.cover) <= MOBILE_COVER_LIMIT else None}
+
+
+def _mobile_do_refresh(payload, settings, target, revision, library_uri):
+    try:
+        if storage.revision(target) != revision:
+            return {'ma_status': 'pending', 'ma_message': '저장 후 파일이 변경되어 MA 갱신을 중단했습니다'}
+        result = _mobile_ma_call(settings, 'music/refresh_item', {'media_item': library_uri}, timeout=180)
+        _mobile_mapping(result, payload, settings)
+        if storage.revision(target) != revision:
+            return {'ma_status': 'pending', 'ma_message': 'MA 갱신 도중 파일이 변경되었습니다'}
+        return {'ma_status': 'refreshed'}
+    except (HTTPException, OSError, storage.StorageError):
+        return {'ma_status': 'pending', 'ma_message': '원본 저장 결과와 별개로 MA 갱신을 재시도해야 합니다'}
+
+
+@app.get('/api/mobile-tags/capabilities')
+def mobile_tag_capabilities(request: Request):
+    settings = _mobile_settings(request)
+    return {'version': 1, 'provider_instance': settings[2], 'fields': list(storage.FIELDS),
+            'cover': True, 'lyrics': True, 'ids': sorted(MOBILE_ID_KEYS), 'rename': False,
+            'extensions': list(original_tags.SUPPORTED_EXTS)}
+
+
+@app.post('/api/mobile-tags/read')
+def mobile_tag_read(payload: MobileTrackRead, request: Request):
+    settings = _mobile_settings(request)
+    try:
+        target, uri = _mobile_target(payload, settings)
+        with storage.OPERATION_LOCK:
+            rename_service.check_ready(DATA_ROOT, MUSIC_ROOT)
+            return _mobile_read_locked(target, uri)
+    except (storage.StorageError, OSError, original_tags.UnsupportedFile) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.post('/api/mobile-tags/save')
+def mobile_tag_save(payload: MobileTrackSave, request: Request):
+    settings = _mobile_settings(request)
+    cover = None
+    if payload.cover_base64 is not None:
+        try:
+            cover = base64.b64decode(payload.cover_base64, validate=True)
+            if not cover or len(cover) > MOBILE_COVER_LIMIT:
+                raise ValueError('cover size')
+        except (ValueError, binascii.Error) as exc:
+            raise HTTPException(422, '커버 이미지가 잘못되었거나 너무 큽니다') from exc
+    if payload.lyrics is not None and not payload.lyrics.strip():
+        raise HTTPException(422, '빈 가사로 기존 가사를 삭제할 수 없습니다')
+    if not (payload.values or payload.ids or payload.lyrics or cover):
+        raise HTTPException(422, '수정 항목이 없습니다')
+    try:
+        target, uri = _mobile_target(payload, settings)
+        with storage.OPERATION_LOCK:
+            rename_service.check_ready(DATA_ROOT, MUSIC_ROOT)
+            target = storage.resolve_music(MUSIC_ROOT, payload.provider_item_id)
+            if storage.revision(target) != payload.expected_revision:
+                raise HTTPException(409, '파일이 변경되었습니다. 다시 불러오세요')
+            before = original_tags.read_file(str(target))
+            if payload.lyrics is not None and before.synced:
+                raise HTTPException(409, '동기화 가사가 있는 파일은 가사 편집을 지원하지 않습니다')
+            outcome = storage.save(target, MUSIC_ROOT.resolve(), BACKUP_ROOT, payload.values,
+                                   list(payload.values), False, payload.expected_revision,
+                                   cover=cover, lyrics=payload.lyrics, rename=False,
+                                   ids=original_tags.Ids.from_dict(payload.ids) if payload.ids else None,
+                                   replace_lyrics=payload.lyrics is not None, asset_root=DATA_ROOT)
+            if outcome.get('status') not in ('saved', 'partial', 'skipped') or (outcome.get('status') == 'partial' and not outcome.get('music_saved')):
+                raise HTTPException(409, '원본 파일 저장 실패')
+            try:
+                actual = _mobile_read_locked(target, uri)
+                if any(actual['values'][k] != v for k, v in payload.values.items()):
+                    raise storage.StorageError('요청한 태그와 저장 결과가 다릅니다')
+            except (storage.StorageError, OSError, original_tags.UnsupportedFile):
+                return {'file_status': 'partial', 'ma_status': 'pending', 'message': '저장 후 검증에 실패했습니다. 파일을 다시 읽어 확인하세요'}
+        return {'file_status': outcome['status'], 'file': actual, 'message': outcome.get('warning'),
+                **_mobile_do_refresh(payload, settings, target, actual['revision'], uri)}
+    except (storage.StorageError, OSError, original_tags.UnsupportedFile) as exc:
+        raise HTTPException(409, str(exc)) from exc
+
+
+@app.post('/api/mobile-tags/refresh')
+def mobile_tag_refresh(payload: MobileTrackRefresh, request: Request):
+    settings = _mobile_settings(request)
+    try:
+        target, uri = _mobile_target(payload, settings)
+        return _mobile_do_refresh(payload, settings, target, payload.expected_revision, uri)
+    except (storage.StorageError, OSError, original_tags.UnsupportedFile) as exc:
+        raise HTTPException(409, str(exc)) from exc
 
 
 @app.get("/api/files/{path:path}")
