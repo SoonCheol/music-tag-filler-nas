@@ -41,8 +41,19 @@ class MobileTagApiTests(unittest.TestCase):
         self.assertEqual(url, 'http://test-ma:8095/api')
         self.assertFalse(kwargs['allow_redirects'])
         command = kwargs['json']['command']; self.ma_commands.append(command)
-        if command == 'music/refresh_item' and self.fail_refresh:
-            raise main.requests.ConnectionError('mock offline')
+        if command == 'music/refresh_item':
+            if self.fail_refresh:
+                raise main.requests.ConnectionError('mock offline')
+            item = kwargs['json']['args']['media_item']
+            self.assertEqual(item['provider'], 'test-local')
+            self.assertEqual(len(item['provider_mappings']), 1)
+            self.assertEqual(item['item_id'], item['provider_mappings'][0]['item_id'])
+            return SimpleNamespace(status_code=200, json=lambda: item)
+        if command == 'music/tracks/update':
+            args = kwargs['json']['args']
+            self.assertEqual(args['item_id'], '1')
+            self.assertTrue(args['overwrite'])
+            self.track = dict(self.track, provider_mappings=args['update']['provider_mappings'])
         return SimpleNamespace(status_code=200, json=lambda: self.track)
 
     def make_song(self, ext, codec):
@@ -87,10 +98,33 @@ class MobileTagApiTests(unittest.TestCase):
         with self.assertRaises(HTTPException) as err:
             main.mobile_tag_save(MobileTrackSave(**payload,values={'title':'blocked'}),self.request)
         self.assertEqual(err.exception.status_code,409); self.assertEqual(path.read_bytes(),original)
-        self.track['provider_mappings'].append(dict(self.track['provider_mappings'][0]))
+        self.track['provider_mappings'][0]['item_id'] = 'unrelated.flac'
         with self.assertRaises(HTTPException):
             main.mobile_tag_save(MobileTrackSave(**self.payload(path),values={'title':'blocked'}),self.request)
         self.assertEqual(path.read_bytes(),original); self.assertNotIn('music/refresh_item',self.ma_commands)
+
+    def test_multiple_providers_and_local_paths_only_edit_selected_file(self):
+        path = self.make_song('flac','flac')
+        other = self.root / 'other.flac'
+        other.write_bytes(path.read_bytes())
+        other_before = other.read_bytes()
+        self.track['provider_mappings'][0]['available'] = False
+        other_mapping = dict(self.track['provider_mappings'][0], item_id=other.name, available=True)
+        streaming_mapping = {'provider_instance':'test-stream', 'provider_domain':'spotify',
+                             'item_id':'remote-track', 'available':True}
+        self.track['provider_mappings'].extend([other_mapping, streaming_mapping])
+        result = main.mobile_tag_read(MobileTrackRead(provider_instance='test-local',
+                                    provider_item_id=path.name), self.request)
+        self.assertEqual(result['filename'], path.name)
+        saved = main.mobile_tag_save(MobileTrackSave(**self.payload(path),
+                                    values={'title':'Only selected'}), self.request)
+        self.assertEqual(saved['file_status'], 'saved')
+        self.assertEqual(saved['ma_status'], 'refreshed')
+        self.assertEqual(tags.read_file(str(path)).tags.title, 'Only selected')
+        self.assertEqual(other.read_bytes(), other_before)
+        self.assertIn(other_mapping, self.track['provider_mappings'])
+        self.assertIn(streaming_mapping, self.track['provider_mappings'])
+        self.assertIn('music/tracks/update', self.ma_commands)
 
     def test_ma_failure_and_retry_do_not_repeat_file_save(self):
         path=self.make_song('flac','flac'); self.fail_refresh=True

@@ -1093,17 +1093,22 @@ def _mobile_ma_call(settings, command, args, timeout=20):
         raise HTTPException(502, 'MA 서버 요청 실패') from exc
 
 
+def _mobile_selected_mapping(track, payload, settings):
+    mappings = track.get('provider_mappings')
+    if not isinstance(mappings, list) or payload.provider_instance != settings[2]:
+        raise HTTPException(409, '등록된 NAS 원본 파일 정보를 찾을 수 없습니다')
+    for mapping in mappings:
+        if (isinstance(mapping, dict) and mapping.get('provider_instance') == settings[2]
+                and mapping.get('provider_domain') == 'filesystem_local'
+                and mapping.get('item_id') == payload.provider_item_id):
+            return mapping
+    raise HTTPException(409, 'MA 원본 파일 식별자가 일치하지 않습니다')
+
+
 def _mobile_mapping(track, payload, settings):
     if not isinstance(track, dict) or track.get('provider') != 'library' or track.get('media_type') != 'track':
         raise HTTPException(409, 'MA 라이브러리 곡이 아닙니다')
-    mappings = track.get('provider_mappings')
-    if not isinstance(mappings, list) or len(mappings) != 1 or not isinstance(mappings[0], dict):
-        raise HTTPException(409, '공급자가 하나인 로컬 곡만 편집할 수 있습니다')
-    mapping = mappings[0]
-    if (payload.provider_instance != settings[2] or mapping.get('provider_instance') != settings[2]
-            or mapping.get('provider_domain') != 'filesystem_local' or mapping.get('available') is not True
-            or mapping.get('item_id') != payload.provider_item_id):
-        raise HTTPException(409, 'MA 원본 파일 식별자가 일치하지 않습니다')
+    _mobile_selected_mapping(track, payload, settings)
     library_uri = track.get('uri')
     if not isinstance(library_uri, str) or not library_uri.startswith('library://track/'):
         raise HTTPException(409, 'MA 라이브러리 URI를 확인할 수 없습니다')
@@ -1144,8 +1149,49 @@ def _mobile_do_refresh(payload, settings, target, revision, library_uri):
     try:
         if storage.revision(target) != revision:
             return {'ma_status': 'pending', 'ma_message': '저장 후 파일이 변경되어 MA 갱신을 중단했습니다'}
-        result = _mobile_ma_call(settings, 'music/refresh_item', {'media_item': library_uri}, timeout=180)
+        current = _mobile_ma_call(settings, 'music/get_library_item', {
+            'media_type': 'track', 'item_id': payload.provider_item_id,
+            'provider_instance_id_or_domain': payload.provider_instance,
+        })
+        _mobile_mapping(current, payload, settings)
+        selected = _mobile_selected_mapping(current, payload, settings)
+        # A library refresh normally selects the highest-priority provider. Ask for
+        # the exact local provider track instead; this first refresh has no library ID.
+        provider_track = dict(current, provider=payload.provider_instance,
+                              item_id=payload.provider_item_id, provider_mappings=[selected])
+        fresh = _mobile_ma_call(settings, 'music/refresh_item',
+                                {'media_item': provider_track}, timeout=180)
+        if (not isinstance(fresh, dict) or fresh.get('provider') != payload.provider_instance
+                or fresh.get('item_id') != payload.provider_item_id or fresh.get('media_type') != 'track'):
+            raise HTTPException(409, 'MA가 선택한 원본과 다른 곡을 반환했습니다')
+        fresh_mapping = dict(_mobile_selected_mapping(fresh, payload, settings))
+        # Re-read the library before writing it: retain every other provider and
+        # every other local path, even those in the same provider instance.
+        latest = _mobile_ma_call(settings, 'music/get_library_item', {
+            'media_type': 'track', 'item_id': payload.provider_item_id,
+            'provider_instance_id_or_domain': payload.provider_instance,
+        })
+        _mobile_mapping(latest, payload, settings)
+        selected = _mobile_selected_mapping(latest, payload, settings)
+        if fresh_mapping.get('in_library') is None and selected.get('in_library') is not None:
+            fresh_mapping['in_library'] = selected['in_library']
+        def mapping_key(mapping):
+            return (mapping.get('provider_instance'), mapping.get('provider_domain'), mapping.get('item_id'))
+        mappings = latest['provider_mappings']
+        if any(not isinstance(mapping, dict) for mapping in mappings):
+            raise HTTPException(409, 'MA 공급자 응답이 잘못되었습니다')
+        fresh = dict(fresh, provider_mappings=[fresh_mapping] + [
+            mapping for mapping in mappings if mapping_key(mapping) != mapping_key(selected)
+        ])
+        if storage.revision(target) != revision:
+            return {'ma_status': 'pending', 'ma_message': 'MA 갱신 전 파일이 변경되었습니다'}
+        result = _mobile_ma_call(settings, 'music/tracks/update', {
+            'item_id': library_uri.rsplit('/', 1)[-1], 'update': fresh, 'overwrite': True,
+        }, timeout=180)
         _mobile_mapping(result, payload, settings)
+        if not {mapping_key(mapping) for mapping in mappings}.issubset(
+                {mapping_key(mapping) for mapping in result['provider_mappings'] if isinstance(mapping, dict)}):
+            raise HTTPException(409, 'MA 공급자 연결 유지 여부를 확인할 수 없습니다')
         if storage.revision(target) != revision:
             return {'ma_status': 'pending', 'ma_message': 'MA 갱신 도중 파일이 변경되었습니다'}
         return {'ma_status': 'refreshed'}

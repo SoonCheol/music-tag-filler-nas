@@ -155,4 +155,4 @@ docs/                  설치·운영·복구·구조·검증 기록
 
 ### 선택적 모바일 단일곡 태그 편집
 
-기존 `MA_API_URL`, `MA_API_TOKEN`(라이브러리 읽기·관리 권한)에 더해 별도 `MOBILE_TAG_API_TOKEN`, `MOBILE_TAG_PROVIDER_INSTANCE`를 운영 설정에 등록합니다. 지정한 filesystem_local 공급자의 상대 경로와 MetaFill `/music`이 동일한 원본을 가리켜야 합니다. 비밀값은 저장소에 기록하지 않습니다. 모바일 API는 기존 원본 백업 및 리비전 검사에 따라 저장하고 MA 개별곡 갱신을 요청합니다. 복수 공급자, CUE, 동기화 가사 편집, 코멘트 및 앨범 그룹 ID는 지원하지 않습니다. 신뢰하는 내부망 또는 HTTPS 연결을 사용합니다.
+기존 `MA_API_URL`, `MA_API_TOKEN`(라이브러리 읽기·관리 권한)에 더해 별도 `MOBILE_TAG_API_TOKEN`, `MOBILE_TAG_PROVIDER_INSTANCE`를 운영 설정에 등록합니다. 지정한 filesystem_local 공급자의 상대 경로와 MetaFill `/music`이 동일한 원본을 가리켜야 합니다. 비밀값은 저장소에 기록하지 않습니다. 모바일 API는 기존 원본 백업 및 리비전 검사에 따라 저장하고 MA 개별곡 갱신을 요청합니다. 복수 공급자로 연결된 곡도 지정된 NAS 원본 파일을 정확히 선택하면 편집할 수 있습니다. 다른 공급자 연결은 보존하며 선택한 파일의 태그로 MA 갱신을 요청합니다. CUE, 동기화 가사 편집, 코멘트 및 앨범 그룹 ID는 지원하지 않습니다. 신뢰하는 내부망 또는 HTTPS 연결을 사용합니다.
