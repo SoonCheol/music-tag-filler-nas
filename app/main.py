@@ -21,7 +21,7 @@ from .request_models import (
     RevertRequest, SearchRequest, RenameRequest, CandidateLyricsRequest, MaSearchRequest,
     MobileTrackRead, MobileTrackRefresh, MobileTrackSave, MOBILE_ID_KEYS, MOBILE_COVER_LIMIT,
 )
-from . import storage, search_service, job_service, preferences, rename_service, job_store, scan_service, lyrics_service
+from . import storage, search_service, job_service, preferences, rename_service, job_store, scan_service, lyrics_service, mobile_tokens
 from .lyrics_service import lyric_response
 from .scan_service import ScanCancellation
 from .upstream import tags as original_tags, match as original_match, search_lyrics as original_lyrics
@@ -40,6 +40,7 @@ BACKUP_ROOT.mkdir(exist_ok=True)
 musicbrainzngs.set_useragent("music-tag-filler-nas", APP_VERSION[1:], "https://github.com/microhan1/music-tag-filler")
 
 app = FastAPI(title="음악 정보 채우기 NAS Web", version=APP_VERSION[1:])
+app.include_router(mobile_tokens.router(lambda: DATA_ROOT))
 
 # --- job store ---
 jobs: Dict[str, dict] = {}
@@ -1066,9 +1067,9 @@ def _mobile_settings(request):
     url = os.getenv('MA_API_URL', '').rstrip('/')
     ma_token = os.getenv('MA_API_TOKEN', '').strip()
     provider = os.getenv('MOBILE_TAG_PROVIDER_INSTANCE', '').strip()
-    if not token or not ma_token or not provider or not re.fullmatch(r'https?://[^/\s@?#]+', url):
+    if not ma_token or not provider or not re.fullmatch(r'https?://[^/\s@?#]+', url):
         raise HTTPException(503, '모바일 태그 편집 서버 설정이 필요합니다')
-    if not hmac.compare_digest(request.headers.get('authorization', '').encode(), ('Bearer ' + token).encode()):
+    if not mobile_tokens.authorized(DATA_ROOT, request.headers.get('authorization', ''), token):
         raise HTTPException(401, '모바일 태그 편집 인증 실패')
     return url, ma_token, provider
 

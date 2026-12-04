@@ -129,3 +129,5 @@ JavaScript 기능 분리 이후에는 `app/static/js/`의 `search-list.js`, `can
 스캔 실행 분리 이후에는 `app/main.py`와 `app/scan_service.py`를 같은 버전으로 복구한다. 실행 의존성·상태 소유권은 [스캔 서비스 구조](SCAN_SERVICE.md)를 따른다. 작업 JSON 형식과 복구 규칙은 변경하지 않았다.
 
 가사 서비스 분리 이후에는 `app/main.py`와 `app/lyrics_service.py`를 같은 버전으로 복구한다. 캐시·토큰은 메모리 전용이며 재시작 시 사라지므로 다시 검색한다. 배포 허용 목록과 Docker `COPY app/`에 포함된다. 상태·잠금 소유권은 [가사 서비스 구조](LYRICS_SERVICE.md)를 따른다.
+
+모바일 토큰 관리 사용 시 /data/mobile-tokens.json(토큰 해시 및 발급 정보)도 /data 전체 백업에 포함합니다. 운영 프록시 비밀값은 기존 운영 환경 설정 백업에 별도로 보존하며 소스에는 포함하지 않습니다. app/mobile_tokens.py, app/mobile_tokens.html, app/static/js/mobile-tokens.js 및 app/main.py를 동일 버전으로 복구합니다.
