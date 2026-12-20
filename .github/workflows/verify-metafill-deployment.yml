@@ -1,0 +1,106 @@
+name: Verify MetaFill deployment without changing NAS
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/verify-metafill-deployment.yml'
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      PORTAINER_API_KEY: ${{ secrets.PORTAINER_API_KEY }}
+      TARGET_IMAGE: ghcr.io/sooncheol/music-tag-filler-nas:v2.0.10-sha-a6a56561574acabdb41d1203af29b30dbdaf6804
+    steps:
+      - name: Check saved pre-deployment snapshot and running service
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, sys, urllib.request, urllib.error
+          base = "https://portainer.homedisk.net/api"
+          key = os.environ["PORTAINER_API_KEY"]
+          target = os.environ["TARGET_IMAGE"]
+          docker = "/endpoints/7/docker"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+          opener = urllib.request.build_opener(NoRedirect())
+          def api(method,path,payload=None,raw=False):
+              req = urllib.request.Request(base+path,method=method,
+                  data=json.dumps(payload).encode() if payload is not None else None,
+                  headers={"X-API-Key":key,"Content-Type":"application/json"})
+              try:
+                  with opener.open(req,timeout=25) as res:
+                      data=res.read(2*1024*1024)
+                  return data.decode("utf-8",errors="replace") if raw else json.loads(data)
+              except urllib.error.HTTPError as exc:
+                  raise RuntimeError("Portainer HTTP "+str(exc.code)) from None
+          def execute(container, code, args=()):
+              ident=api("POST",docker+"/containers/"+container+"/exec",
+                  {"AttachStdout":True,"AttachStderr":True,"Tty":True,
+                   "Cmd":["python","-c",code,*args]})["Id"]
+              if not ident.isalnum():
+                  sys.exit("Invalid exec identifier")
+              out=api("POST",docker+"/exec/"+ident+"/start",{"Detach":False,"Tty":True},raw=True).strip()
+              code=api("GET",docker+"/exec/"+ident+"/json").get("ExitCode")
+              return out, code
+          stack=api("GET","/stacks/32")
+          if (stack.get("Id"),stack.get("Name"),stack.get("EndpointId")) != (32,"music-tag-filler",7):
+              sys.exit("Unexpected stack")
+          c=api("GET",docker+"/containers/music-tag-filler/json")
+          if c["Config"]["Image"] != target or not c["State"]["Running"]:
+              sys.exit("Target image not running")
+          print("Target image running",flush=True)
+          mounts={(m.get("Source"),m.get("Destination"),m.get("RW")) for m in c["Mounts"]}
+          if not {("/volume1/Multimedia/Music","/music",True),
+                  ("/volume3/docker3/music-tag-filler-v6/data","/data",True)}.issubset(mounts):
+              sys.exit("Expected mount configuration differs")
+          if not any(x.get("HostPort")=="8000" for x in c["HostConfig"].get("PortBindings",{}).get("8000/tcp",[])):
+              sys.exit("Expected port differs")
+          if "music-tag-filler_default" not in c["NetworkSettings"]["Networks"]:
+              sys.exit("Expected network differs")
+          if "APP_VERSION=v2.0.10" not in c["Config"].get("Env",[]):
+              sys.exit("Expected image APP_VERSION differs")
+          print("Music/data mounts, port, network and new APP_VERSION=v2.0.10 verified",flush=True)
+          snapshot_code = """
+          import json, os, sys, pathlib, urllib.request, yaml
+          target=sys.argv[1]
+          folder=pathlib.Path(os.getenv('UPDATER_STATE_DIR','/state'))
+          snap=None
+          for path in sorted(folder.glob('music-tag-filler-*.json'),reverse=True):
+              candidate=json.loads(path.read_text(encoding='utf-8'))
+              if candidate.get('after')==target and candidate.get('stack_id')==32 and candidate.get('endpoint_id')==7:
+                  snap=candidate
+                  break
+          if snap is None:
+              print('SNAPSHOT_NOT_FOUND');sys.exit(2)
+          def get(path):
+              req=urllib.request.Request(os.environ['PORTAINER_URL'].rstrip('/')+'/api'+path,
+                     headers={'X-API-Key':os.environ['PORTAINER_API_KEY']})
+              with urllib.request.urlopen(req,timeout=10) as res:
+                  return json.load(res)
+          try:
+              saved=yaml.safe_load(snap['compose'])
+              current=yaml.safe_load(get('/stacks/32/file')['StackFileContent'])
+              saved['services']['music-tag-filler']['image']=target
+              if saved!=current or snap['env']!=(get('/stacks/32').get('Env') or []):
+                  print('SNAPSHOT_CONFIG_MISMATCH');sys.exit(3)
+          except (OSError, ValueError, KeyError):
+              print('SNAPSHOT_CHECK_FAILED');sys.exit(4)
+          print('SNAPSHOT_IMAGE_ONLY_CHANGE')
+          """
+          agent=api("GET",docker+"/containers/nas-updater-agent/json")
+          if agent.get("Name")!="/nas-updater-agent" or not agent["State"]["Running"]:
+              sys.exit("Existing updater container not confirmed")
+          out,code=execute("nas-updater-agent",snapshot_code,(target,))
+          if code!=0 or out!="SNAPSHOT_IMAGE_ONLY_CHANGE":
+              sys.exit(out if out in {"SNAPSHOT_NOT_FOUND","SNAPSHOT_CONFIG_MISMATCH","SNAPSHOT_CHECK_FAILED"} else "Snapshot verification failed")
+          print("Pre-deployment snapshot confirmed: only Compose image changed; stack Env preserved.",flush=True)
+          health,code=execute("music-tag-filler","import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/',timeout=5).status)")
+          if code!=0 or health!="200":
+              sys.exit("Web response not verified")
+          print("Web HTTP 200; deployed MetaFill v2.0.10 confirmed.")
+          PY
