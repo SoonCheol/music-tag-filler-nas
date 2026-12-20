@@ -30,3 +30,31 @@ jobs:
               print("HTTPS response received, but Portainer status API is not confirmed.")
               sys.exit(1)
           PY
+      - name: Verify authenticated access to MetaFill stack 32
+        shell: bash
+        env:
+          PORTAINER_API_KEY: ${{ secrets.PORTAINER_API_KEY }}
+        run: |
+          set -euo pipefail
+          if [ -z "$PORTAINER_API_KEY" ]; then
+            echo "PORTAINER_API_KEY is not configured"
+            exit 1
+          fi
+          response=$(mktemp)
+          trap 'rm -f "$response"' EXIT
+          status=$(curl --proto '=https' --connect-timeout 10 --max-time 20 --silent --show-error --header "X-API-Key: $PORTAINER_API_KEY" --output "$response" --write-out '%{http_code}' 'https://portainer.homedisk.net/api/stacks/32')
+          echo "Authenticated stack GET: HTTP $status"
+          python - "$response" "$status" <<'PY'
+          import json
+          import sys
+          if sys.argv[2] != "200":
+              sys.exit("Authenticated stack access failed; response body not logged.")
+          try:
+              with open(sys.argv[1], encoding="utf-8") as source:
+                  stack = json.load(source)
+          except (ValueError, OSError):
+              sys.exit("Expected JSON stack response; response body not logged.")
+          if not isinstance(stack, dict) or stack.get("Id") != 32 or stack.get("Name") != "music-tag-filler" or stack.get("EndpointId") != 7:
+              sys.exit("Stack identity does not match; response body not logged.")
+          print("Authenticated read confirmed: stack 32, music-tag-filler, endpoint 7.")
+          PY
