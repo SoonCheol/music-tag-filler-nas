@@ -1,0 +1,32 @@
+name: Check Portainer external connectivity (read only)
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/check-portainer-connectivity.yml'
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Check HTTPS status without authentication
+        shell: bash
+        run: |
+          set -euo pipefail
+          status=$(curl --proto '=https' --connect-timeout 10 --max-time 20 --silent --show-error --output "$RUNNER_TEMP/portainer-status.json" --write-out '%{http_code}' 'https://portainer.homedisk.net/api/status')
+          echo "HTTP $status"
+          python - "$RUNNER_TEMP/portainer-status.json" "$status" <<'PY'
+          import json
+          import sys
+          try:
+              body = json.load(open(sys.argv[1], encoding="utf-8"))
+          except (ValueError, OSError):
+              body = {}
+          if sys.argv[2] == "200" and isinstance(body, dict) and ("Version" in body or "version" in body):
+              print("Portainer status API responded; authenticated deployment access remains untested.")
+          else:
+              print("HTTPS response received, but Portainer status API is not confirmed.")
+              sys.exit(1)
+          PY
