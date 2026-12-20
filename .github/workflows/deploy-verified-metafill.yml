@@ -1,0 +1,137 @@
+name: Deploy verified MetaFill build through existing updater
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/deploy-verified-metafill.yml'
+permissions: {}
+concurrency:
+  group: metafill-nas-stack-32
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      PORTAINER_API_KEY: ${{ secrets.PORTAINER_API_KEY }}
+      TARGET_SHA: a6a56561574acabdb41d1203af29b30dbdaf6804
+      TARGET_IMAGE: ghcr.io/sooncheol/music-tag-filler-nas:v2.0.10-sha-a6a56561574acabdb41d1203af29b30dbdaf6804
+    steps:
+      - name: Deploy only through installed NAS updater
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, sys, time, urllib.request, urllib.error
+
+          base = "https://portainer.homedisk.net/api"
+          key = os.environ["PORTAINER_API_KEY"]
+          target = os.environ["TARGET_IMAGE"]
+          sha = os.environ["TARGET_SHA"]
+          if not key:
+              sys.exit("Portainer API credential missing")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+          opener = urllib.request.build_opener(NoRedirect())
+          def api(method, path, payload=None, raw=False):
+              body = json.dumps(payload).encode() if payload is not None else None
+              req = urllib.request.Request(base + path, data=body, method=method,
+                  headers={"X-API-Key": key, "Content-Type": "application/json"})
+              try:
+                  with opener.open(req, timeout=35) as res:
+                      data = res.read(2 * 1024 * 1024)
+                  return data.decode("utf-8", errors="replace") if raw else json.loads(data)
+              except urllib.error.HTTPError as e:
+                  raise RuntimeError("Portainer API HTTP " + str(e.code)) from None
+              except (OSError, ValueError):
+                  raise RuntimeError("Portainer request or response failed") from None
+          docker = "/endpoints/7/docker"
+          stack = api("GET", "/stacks/32")
+          if (stack.get("Id"), stack.get("Name"), stack.get("EndpointId"), stack.get("Type")) != (32,"music-tag-filler",7,2):
+              sys.exit("Unexpected stack identity; no deployment")
+          if stack.get("GitConfig") or stack.get("gitConfig"):
+              sys.exit("GitOps stack not supported by existing updater")
+          def inspect():
+              result = api("GET", docker + "/containers/music-tag-filler/json")
+              if result.get("Name") != "/music-tag-filler":
+                  raise RuntimeError("Unexpected container identity")
+              return result
+          def config(c):
+              return (
+                  sorted((m.get("Source"), m.get("Destination"),m.get("RW")) for m in c.get("Mounts",[])),
+                  sorted(c["Config"].get("Env") or []),
+                  c["HostConfig"].get("PortBindings"),
+                  sorted(c["NetworkSettings"].get("Networks",{})),
+              )
+          old = inspect()
+          before = config(old)
+          for required in (("/volume1/Multimedia/Music","/music",True),
+                           ("/volume3/docker3/music-tag-filler-v6/data","/data",True)):
+              if required not in before[0]:
+                  sys.exit("Expected music or data mount differs; no deployment")
+          if not old.get("State",{}).get("Running"):
+              sys.exit("Existing container not running; no deployment")
+          def execute(code, args=()):
+              response = api("POST", docker + "/containers/music-tag-filler/exec",
+                  {"AttachStdout":True,"AttachStderr":True,"Tty":True,
+                   "Cmd":["python","-c",code,*args]})
+              ident = response.get("Id","")
+              if not ident or not ident.isalnum():
+                  raise RuntimeError("Docker exec creation failed")
+              result = api("POST",docker + "/exec/"+ident+"/start",{"Detach":False,"Tty":True},raw=True)
+              info = api("GET",docker + "/exec/"+ident+"/json")
+              return result.strip(), info.get("ExitCode")
+          if old["Config"]["Image"] != target:
+              print("Existing image differs; checking installed update service.", flush=True)
+              apply_code = """
+          import json, sys, urllib.request, urllib.error
+          sha, image = sys.argv[1:]
+          base = 'http://127.0.0.1:8000'
+          try:
+              with urllib.request.urlopen(base + '/api/updater/status', timeout=15) as r:
+                  status = json.load(r)
+          except (OSError, ValueError):
+              print('UPDATER_UNAVAILABLE')
+              sys.exit(2)
+          if status.get('latest_sha') != sha or status.get('latest_image') != image or status.get('available') is not True:
+              print('UPDATER_TARGET_MISMATCH')
+              sys.exit(3)
+          payload = {'expected_current':status['current'],'expected_latest':sha}
+          req = urllib.request.Request(base + '/api/updater/apply', data=json.dumps(payload).encode(),
+              headers={'Content-Type':'application/json','X-Requested-With':'NAS-Updater'}, method='POST')
+          try:
+              with urllib.request.urlopen(req, timeout=25) as r:
+                  result = json.load(r)
+              if result.get('accepted') is not True:
+                  raise ValueError('not accepted')
+          except (OSError, ValueError):
+              print('UPDATER_REJECTED')
+              sys.exit(4)
+          print('UPDATER_ACCEPTED')
+          """
+              output, exit_code = execute(apply_code,(sha,target))
+              if exit_code != 0 or output != "UPDATER_ACCEPTED":
+                  allowed = {"UPDATER_UNAVAILABLE","UPDATER_TARGET_MISMATCH","UPDATER_REJECTED"}
+                  sys.exit(output if output in allowed else "Existing updater did not confirm acceptance")
+              print("Existing updater accepted exact verified image; it handles stack snapshot and image-only redeploy.", flush=True)
+          else:
+              print("Target image already installed.", flush=True)
+          for attempt in range(30):
+              time.sleep(6)
+              try:
+                  now = inspect()
+              except RuntimeError:
+                  continue
+              if now["Config"]["Image"] != target or not now.get("State",{}).get("Running"):
+                  continue
+              if config(now) != before:
+                  sys.exit("Deployment configuration differs; manual review required")
+              health, code = execute("import urllib.request; print(urllib.request.urlopen('http://127.0.0.1:8000/',timeout=5).status)")
+              if code == 0 and health == "200":
+                  print("Deployment verified: exact image, running container, mounts/env/ports/networks unchanged, web HTTP 200.")
+                  break
+          else:
+              sys.exit("Deployment not verified within timeout; no automatic rollback or retry")
+          PY
