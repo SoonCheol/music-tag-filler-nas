@@ -34,6 +34,7 @@ class MobileTagApiTests(unittest.TestCase):
         self.request = SimpleNamespace(headers={'authorization':'Bearer test-only'})
         self.ma_commands = []
         self.track = None
+        self.provider_track = None
         self.fail_refresh = False
         p = patch.object(main.requests, 'post', side_effect=self.ma_post); p.start(); self.addCleanup(p.stop)
 
@@ -41,6 +42,8 @@ class MobileTagApiTests(unittest.TestCase):
         self.assertEqual(url, 'http://test-ma:8095/api')
         self.assertFalse(kwargs['allow_redirects'])
         command = kwargs['json']['command']; self.ma_commands.append(command)
+        if command == 'music/tracks/get':
+            return SimpleNamespace(status_code=200, json=lambda: self.provider_track)
         if command == 'music/refresh_item':
             if self.fail_refresh:
                 raise main.requests.ConnectionError('mock offline')
@@ -102,6 +105,36 @@ class MobileTagApiTests(unittest.TestCase):
         with self.assertRaises(HTTPException):
             main.mobile_tag_save(MobileTrackSave(**self.payload(path),values={'title':'blocked'}),self.request)
         self.assertEqual(path.read_bytes(),original); self.assertNotIn('music/refresh_item',self.ma_commands)
+
+    def test_unregistered_track_edit_uses_exact_provider_and_preserves_audio(self):
+        path = self.make_song('mp3', 'libmp3lame')
+        initial = path.read_bytes()
+        _, _, layout = tags._layout(initial, tags.format_of(str(path)))
+        self.provider_track = dict(self.track, provider='test-local', item_id=path.name)
+        self.track = None
+        payload = dict(self.payload(path), library_uri='')
+        target = MobileTrackRead(provider_instance='test-local', provider_item_id=path.name)
+        original = main.mobile_tag_read(target, self.request)
+        self.assertEqual(original['library_uri'], '')
+        self.assertEqual(original['filename'], path.name)
+        result = main.mobile_tag_save(MobileTrackSave(**payload, values={'title':'Unregistered'}), self.request)
+        self.assertEqual(result['file_status'], 'saved')
+        self.assertEqual(result['ma_status'], 'not_in_library')
+        self.assertEqual(tags.read_file(str(path)).tags.title, 'Unregistered')
+        self.assertEqual(tags._audio_bytes(path.read_bytes(), tags.format_of(str(path)), layout),
+                         tags._audio_bytes(initial, tags.format_of(str(path)), layout))
+        self.assertNotIn('music/tracks/update', self.ma_commands)
+        self.assertNotIn('music/refresh_item', self.ma_commands)
+
+    def test_unregistered_track_rejects_wrong_provider_identity(self):
+        path = self.make_song('flac', 'flac')
+        initial = path.read_bytes()
+        self.provider_track = dict(self.track, provider='test-local', item_id='other.flac')
+        self.track = None
+        with self.assertRaises(HTTPException):
+            main.mobile_tag_save(MobileTrackSave(**dict(self.payload(path), library_uri=''),
+                                                values={'title':'Blocked'}), self.request)
+        self.assertEqual(path.read_bytes(), initial)
 
     def test_multiple_providers_and_local_paths_only_edit_selected_file(self):
         path = self.make_song('flac','flac')

@@ -1125,7 +1125,23 @@ def _mobile_target(payload, settings):
         'media_type': 'track', 'item_id': payload.provider_item_id,
         'provider_instance_id_or_domain': payload.provider_instance,
     })
-    library_uri = _mobile_mapping(track, payload, settings)
+    if track is None:
+        # Only an explicitly absent library entry may use the exact provider track.
+        # Never fall back after a mismatched library mapping or failed MA request.
+        track = _mobile_ma_call(settings, 'music/tracks/get', {
+            'item_id': payload.provider_item_id,
+            'provider_instance_id_or_domain': payload.provider_instance,
+        })
+        if (not isinstance(track, dict) or track.get('media_type') != 'track'
+                or track.get('provider') != payload.provider_instance
+                or track.get('item_id') != payload.provider_item_id):
+            raise HTTPException(409, 'MA 원본 파일 식별자가 일치하지 않습니다')
+        _mobile_selected_mapping(track, payload, settings)
+        library_uri = ''
+        if getattr(payload, 'library_uri', '') != '':
+            raise HTTPException(409, 'MA 라이브러리 곡이 변경되었습니다')
+    else:
+        library_uri = _mobile_mapping(track, payload, settings)
     target = storage.resolve_music(MUSIC_ROOT, payload.provider_item_id)
     return target, library_uri
 
@@ -1150,6 +1166,8 @@ def _mobile_do_refresh(payload, settings, target, revision, library_uri):
     try:
         if storage.revision(target) != revision:
             return {'ma_status': 'pending', 'ma_message': '저장 후 파일이 변경되어 MA 갱신을 중단했습니다'}
+        if not library_uri:
+            return {'ma_status': 'not_in_library', 'ma_message': 'MA 라이브러리 미등록 곡: 원본만 저장했습니다'}
         current = _mobile_ma_call(settings, 'music/get_library_item', {
             'media_type': 'track', 'item_id': payload.provider_item_id,
             'provider_instance_id_or_domain': payload.provider_instance,

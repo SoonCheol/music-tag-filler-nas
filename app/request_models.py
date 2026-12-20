@@ -128,7 +128,7 @@ class MobileTrackRead(MobileTrackTarget):
 
 
 class MobileTrackRefresh(MobileTrackTarget):
-    library_uri: str = Field(min_length=1, max_length=512)
+    library_uri: str = Field(max_length=512)
     expected_revision: str = Field(pattern=r'^[0-9a-f]{64}$')
 
 
