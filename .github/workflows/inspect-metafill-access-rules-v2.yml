@@ -1,0 +1,41 @@
+name: Inspect NPM MetaFill host and Authelia rules
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/inspect-metafill-access-rules-v2.yml'
+  workflow_dispatch:
+
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      PORTAINER_API_KEY: ${{ secrets.PORTAINER_API_KEY }}
+    steps:
+      - name: Read-only inspect proxy configuration
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, sys, urllib.request
+          key=os.environ.get("PORTAINER_API_KEY","")
+          if not key: sys.exit("PORTAINER_API_KEY unavailable")
+          base="https://portainer.homedisk.net/api"
+          docker="/endpoints/7/docker"
+          def api(method,path,payload=None):
+              req=urllib.request.Request(base+path,method=method,data=json.dumps(payload).encode() if payload is not None else None,headers={"X-API-Key":key,"Content-Type":"application/json"})
+              with urllib.request.urlopen(req,timeout=25) as r: return r.read(4_000_000)
+          def exec_cmd(name,cmd):
+              info=json.loads(api("POST",docker+"/containers/"+name+"/exec",{"AttachStdout":True,"AttachStderr":True,"Tty":True,"Cmd":["sh","-c",cmd]}))
+              ident=info["Id"]
+              out=api("POST",docker+"/exec/"+ident+"/start",{"Detach":False,"Tty":True}).decode("utf-8","replace")
+              status=json.loads(api("GET",docker+"/exec/"+ident+"/json"))
+              if status.get("ExitCode")!=0: raise RuntimeError(name+" command failed")
+              return out
+          npm = "node -e 'try { const DB=require(\"better-sqlite3\"); const db=new DB(\"/data/database.sqlite\",{readonly:true,fileMustExist:true}); const rows=db.prepare(\"SELECT id,domain_names,forward_host,forward_port,advanced FROM proxy_host WHERE lower(domain_names) LIKE ?\").all(\"%homedisk%\"); console.log(JSON.stringify(rows)); db.close(); } catch(e) { console.log(\"NODE_DB_ERROR:\"+e.message); process.exit(2); }'"
+          print("NPM_HOSTS="+exec_cmd("nginx-proxy-manager",npm).strip())
+          print("AUTHELIA_CONFIG="+exec_cmd("authelia","for f in /config/configuration.yml /config/configuration.yaml; do if [ -f \"$f\" ]; then sed -n '/access_control:/,/^[^ ]/p' \"$f\"; fi; done").strip())
+          PY
