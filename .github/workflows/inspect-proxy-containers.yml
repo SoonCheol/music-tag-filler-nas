@@ -1,0 +1,43 @@
+name: Inspect reverse proxy containers for MetaFill route
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/inspect-proxy-containers.yml'
+  workflow_dispatch:
+
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      PORTAINER_API_KEY: ${{ secrets.PORTAINER_API_KEY }}
+    steps:
+      - name: Read-only inspect proxy container metadata
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, sys, urllib.request
+          key=os.environ.get("PORTAINER_API_KEY","")
+          if not key: sys.exit("PORTAINER_API_KEY unavailable")
+          base="https://portainer.homedisk.net/api"
+          def api(path):
+              req=urllib.request.Request(base+path,headers={"X-API-Key":key})
+              with urllib.request.urlopen(req,timeout=25) as r: return json.load(r)
+          containers=api("/endpoints/7/docker/containers/json?all=0")
+          matches=[]
+          for c in containers:
+              name=(c.get("Names") or [""])[0].lstrip("/")
+              image=c.get("Image","")
+              if any(x in (name+" "+image).lower() for x in ("proxy","authelia","nginx","traefik","caddy")):
+                  info=api("/endpoints/7/docker/containers/"+c["Id"]+"/json")
+                  matches.append({
+                    "name":name,"image":image,"state":info.get("State",{}).get("Status"),
+                    "mounts":[{"source":m.get("Source"),"destination":m.get("Destination"),"rw":m.get("RW")} for m in info.get("Mounts",[])],
+                    "networks":list((info.get("NetworkSettings",{}).get("Networks") or {}).keys())
+                  })
+          print(json.dumps(matches,ensure_ascii=False))
+          PY
