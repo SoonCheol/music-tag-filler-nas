@@ -14,6 +14,7 @@
 
 - `MA_API_URL`: 내부에서 접속 가능한 MA 서버 URL (예: `http://music-assistant:8095` — 실제 네트워크에 맞게 설정)
 - `MA_API_TOKEN`: MA에서 발급한 장기 Bearer 토큰
+- `MA_LIBRARY_DB` (선택): 모바일 앨범 곡 수 조회용 Music Assistant `library.db`의 컨테이너 내부 절대 경로. 원본 MA DB 디렉터리를 읽기 전용으로 마운트하고 (예: `/ma-library:ro`) 이 변수에 `/ma-library/library.db`를 지정합니다. 미설정 시 앨범 곡 수 조회만 비활성화되며 기존 기능은 유지됩니다. DB 파일을 직접 수정하거나 WAL을 제외한 복사본으로 대체하지 않습니다.
 
 설정이 없으면 `/api/ma/search`는 HTTP 503을 반환하며 기존 폴더 검색은 계속 작동합니다. 운영 Portainer 스택의 설정은 배포 전에 별도로 확인합니다. 외부에서 확인되지 않은 원격 MA 항목, 경로가 일치하지 않는 음악, 지원하지 않는 파일 형식은 편집 목록에 추가하지 않습니다.
 

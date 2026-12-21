@@ -44,7 +44,12 @@ jobs:
           if c.get("Name") != "/music-assistant" or not c["State"]["Running"]:
               sys.exit("Expected running music-assistant container not found")
           print("Portainer authenticated; Music Assistant container running",flush=True)
-          code = '''import json, sqlite3
+          code = '''import json, sqlite3, urllib.request
+          with urllib.request.urlopen("http://127.0.0.1:8095/info", timeout=5) as info:
+              server_id = json.load(info).get("server_id")
+          if not isinstance(server_id, str) or not server_id:
+              raise SystemExit("MA /info did not return a server identifier")
+          print("MA /info server_id present")
           from pathlib import Path
           paths = list(Path("/data").rglob("library.db"))
           if len(paths) != 1:

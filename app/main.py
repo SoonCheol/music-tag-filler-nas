@@ -1,4 +1,5 @@
-import os, json, re, uuid, time, threading, logging
+import os, json, re, uuid, time, threading, logging, sqlite3
+from contextlib import closing
 from pathlib import Path
 from typing import Dict, Optional
 import requests, musicbrainzngs
@@ -1216,6 +1217,39 @@ def _mobile_do_refresh(payload, settings, target, revision, library_uri):
         return {'ma_status': 'refreshed'}
     except (HTTPException, OSError, storage.StorageError):
         return {'ma_status': 'pending', 'ma_message': '원본 저장 결과와 별개로 MA 갱신을 재시도해야 합니다'}
+
+
+
+def _read_album_counts(db_path: Path):
+    if not db_path.is_absolute() or not db_path.is_file():
+        raise HTTPException(503, 'MA 앨범 집계용 읽기 전용 DB가 설정되지 않았습니다')
+    try:
+        with closing(sqlite3.connect(db_path.as_uri() + '?mode=ro', uri=True, timeout=3)) as db:
+            db.execute('PRAGMA query_only=ON')
+            return {str(album_id): count for album_id, count in db.execute(
+                'SELECT album_id, COUNT(DISTINCT track_id) FROM album_tracks GROUP BY album_id'
+            )}
+    except sqlite3.Error as exc:
+        raise HTTPException(503, 'MA 앨범 곡 수를 조회할 수 없습니다') from exc
+
+
+@app.get('/api/mobile-tags/album-counts')
+def mobile_album_counts(request: Request):
+    url, token, _ = _mobile_settings(request)
+    db_path = os.getenv('MA_LIBRARY_DB', '').strip()
+    if not db_path:
+        raise HTTPException(503, 'MA 앨범 집계용 읽기 전용 DB가 설정되지 않았습니다')
+    try:
+        info = requests.get(url + '/info', headers={'Authorization': 'Bearer ' + token},
+                            timeout=5, allow_redirects=False)
+        if info.status_code != 200:
+            raise ValueError('MA server info error')
+        server_id = info.json()['server_id']
+        if not isinstance(server_id, str) or not server_id:
+            raise ValueError('Missing MA server identifier')
+    except (requests.RequestException, ValueError, KeyError, TypeError) as exc:
+        raise HTTPException(502, 'MA 서버 식별 정보를 확인할 수 없습니다') from exc
+    return {'server_id': server_id, 'counts': _read_album_counts(Path(db_path))}
 
 
 @app.get('/api/mobile-tags/capabilities')
