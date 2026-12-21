@@ -1,0 +1,245 @@
+name: Deploy MetaFill album count read-only mount
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/deploy-album-count.yml'
+permissions: {}
+concurrency:
+  group: metafill-nas-stack-32
+  cancel-in-progress: false
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    env:
+      PORTAINER_API_KEY: ${{ secrets.PORTAINER_API_KEY }}
+      TARGET_SHA: a9d7242e63aca70b8a31d4b7e51c54155784a205
+      TARGET_IMAGE: ghcr.io/sooncheol/music-tag-filler-nas:v2.0.11-sha-a9d7242e63aca70b8a31d4b7e51c54155784a205
+    steps:
+      - name: Apply only verified image and read-only MA library mount
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, sys, time, urllib.request, urllib.error
+          base = "https://portainer.homedisk.net/api"
+          key = os.environ["PORTAINER_API_KEY"]
+          target = os.environ["TARGET_IMAGE"]
+          sha = os.environ["TARGET_SHA"]
+          docker = "/endpoints/7/docker"
+          if not key:
+              sys.exit("Portainer credential missing")
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+          opener = urllib.request.build_opener(NoRedirect())
+          def api(method, path, payload=None, raw=False):
+              req = urllib.request.Request(base + path, method=method,
+                  data=json.dumps(payload).encode() if payload is not None else None,
+                  headers={"X-API-Key":key,"Content-Type":"application/json"})
+              try:
+                  with opener.open(req, timeout=150 if raw else 30) as res:
+                      data=res.read(2*1024*1024)
+                  return data.decode("utf-8",errors="replace") if raw else json.loads(data)
+              except urllib.error.HTTPError as exc:
+                  raise RuntimeError("Portainer HTTP "+str(exc.code)) from None
+              except (OSError, ValueError):
+                  raise RuntimeError("Portainer request/response failed; check state without retry") from None
+          def execute(container, code, args=()):
+              ident=api("POST",docker+"/containers/"+container+"/exec",
+                  {"AttachStdout":True,"AttachStderr":True,"Tty":True,"Cmd":["python","-c",code,*args]})["Id"]
+              if not ident.isalnum():
+                  sys.exit("Invalid exec identifier")
+              out=api("POST",docker+"/exec/"+ident+"/start",{"Detach":False,"Tty":True},raw=True).strip()
+              status=api("GET",docker+"/exec/"+ident+"/json")
+              return out,status.get("ExitCode")
+          def inspect(container):
+              result=api("GET",docker+"/containers/"+container+"/json")
+              if result.get("Name") != "/"+container or not result.get("State",{}).get("Running"):
+                  raise RuntimeError("Expected running container not found")
+              return result
+          def mounts(c):
+              return {(m["Source"],m["Destination"],m["RW"]) for m in c.get("Mounts",[])}
+          def config_env(c):
+              return dict(x.split("=",1) for x in c["Config"].get("Env",[]) if "=" in x)
+          stack=api("GET","/stacks/32")
+          if (stack.get("Id"),stack.get("Name"),stack.get("EndpointId"),stack.get("Type")) != (32,"music-tag-filler",7,2) or stack.get("GitConfig") or stack.get("gitConfig"):
+              sys.exit("Unexpected stack; no deployment")
+          old=inspect("music-tag-filler")
+          ma=inspect("music-assistant")
+          old_mounts=mounts(old)
+          if not {("/volume1/Multimedia/Music","/music",True),("/volume3/docker3/music-tag-filler-v6/data","/data",True)}.issubset(old_mounts):
+              sys.exit("Existing music/data mounts differ; no deployment")
+          if any(d=="/ma-library" for _,d,_ in old_mounts) or "MA_LIBRARY_DB" in config_env(old):
+              sys.exit("Album DB mount already present; verify manually, no repeated deployment")
+          data_mounts=[m for m in ma.get("Mounts",[]) if m.get("Destination")=="/data" and m.get("Type")=="bind"]
+          if len(data_mounts)!=1:
+              sys.exit("Expected one MA data bind; no deployment")
+          probe = '''
+          from pathlib import Path
+          import sqlite3
+          from contextlib import closing
+          paths=list(Path("/data").rglob("library.db"))
+          if len(paths)!=1: raise SystemExit("DB not unique")
+          path=paths[0]
+          with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)) as db:
+              db.execute("PRAGMA query_only=ON")
+              db.execute("SELECT COUNT(*) FROM album_tracks").fetchone()
+          print(path.parent.relative_to("/data"))
+          '''
+          relative,rc=execute("music-assistant",probe)
+          from pathlib import PurePosixPath
+          rel=PurePosixPath(relative)
+          if rc or not relative or rel.is_absolute() or ".." in rel.parts or any(ch in relative for ch in "\n\r:"):
+              sys.exit("Unable to resolve MA DB directory; no deployment")
+          source=str(PurePosixPath(data_mounts[0]["Source"])/rel)
+          if not source.startswith("/volume") or any(ch in source for ch in "\n\r:"):
+              sys.exit("Unexpected MA data bind source; no deployment")
+          status_code = '''
+          import json, urllib.request
+          with urllib.request.urlopen("http://127.0.0.1:8000/api/updater/status",timeout=10) as r:
+              s=json.load(r)
+          p=s.get("task") or {}
+          print(json.dumps({"latest_sha":s.get("latest_sha"),"latest_image":s.get("latest_image"),"running":p.get("state") in ("queued","running")}))
+          '''
+          status,rc=execute("music-tag-filler",status_code)
+          if rc!=0:
+              sys.exit("Existing updater status unavailable; no deployment")
+          status=json.loads(status)
+          if status.get("latest_sha")!=sha or status.get("latest_image")!=target or status.get("running"):
+              sys.exit("Updater target mismatch or update in progress; no deployment")
+          print("Stack, running containers, MA data bind, verified image and updater state checked.",flush=True)
+          agent_code = '''
+          import copy, sys, yaml
+          import service
+          source, target, sha = sys.argv[1:]
+          if not source.startswith("/volume") or any(ch in source for ch in "\\r\\n:"):
+              sys.exit("Invalid mount source")
+          matches=[cfg for cfg in service.APPS.values() if cfg["stack_id"]==32 and cfg["endpoint_id"]==7 and cfg["stack"]=="music-tag-filler" and cfg["service"]=="music-tag-filler"]
+          if len(matches)!=1: sys.exit("Updater allowlist mismatch")
+          cfg=matches[0]
+          verified_status=service.status(cfg)
+          if verified_status["latest_sha"]!=sha or verified_status["latest_image"]!=target:
+              sys.exit("Verified target changed")
+          service.safety_check(cfg)
+          stack,raw,model,before=service.current_stack(cfg)
+          name=cfg["service"]
+          desired=copy.deepcopy(model)
+          entry=desired["services"][name]
+          entry["image"]=target
+          volumes=entry.get("volumes")
+          env=entry.get("environment")
+          if not isinstance(volumes,list) or not isinstance(env,(dict,list)):
+              sys.exit("Unexpected stack volumes/environment structure")
+          mount=source+":/ma-library:ro"
+          if any("/ma-library" in str(x) for x in volumes) or "MA_LIBRARY_DB" in str(env):
+              sys.exit("Album configuration already exists")
+          volumes.append(mount)
+          if isinstance(env,dict):
+              env["MA_LIBRARY_DB"]="/ma-library/library.db"
+          else:
+              env.append("MA_LIBRARY_DB=/ma-library/library.db")
+          updated=service.patched_stack(raw,model,name,target)
+          def mapping(node,key):
+              return next((v for k,v in node.value if k.value==key),None)
+          def append_block(text,field,line):
+              root=yaml.compose(text)
+              node=mapping(mapping(mapping(root,"services"),name),field)
+              if node is None or node.flow_style or not node.value:
+                  sys.exit("Unsupported non-block compose structure; no deployment")
+              lines=text.splitlines(keepends=True)
+              pos=node.end_mark.line
+              if pos>len(lines): sys.exit("Invalid insertion position")
+              if pos and not lines[pos-1].endswith("\\n"): lines[pos-1]+="\\n"
+              lines.insert(pos," "*node.start_mark.column+line+"\\n")
+              return "".join(lines)
+          updated=append_block(updated,"volumes","- "+mount)
+          updated=append_block(updated,"environment","MA_LIBRARY_DB: /ma-library/library.db" if isinstance(env,dict) else "- MA_LIBRARY_DB=/ma-library/library.db")
+          if yaml.safe_load(updated)!=desired:
+              sys.exit("Compose semantic comparison failed; no deployment")
+          backup=service.private_snapshot(cfg,stack,raw,before,target)
+          print("Private rollback snapshot:",backup,flush=True)
+          current,raw_now,_,_=service.current_stack(cfg)
+          if raw_now!=raw or (current.get("Env") or [])!=(stack.get("Env") or []):
+              sys.exit("Stack changed concurrently; no deployment")
+          service.safety_check(cfg)
+          service.portainer("PUT","/stacks/32?endpointId=7",
+              {"StackFileContent":updated,"Env":stack.get("Env") or [],"PullImage":True,"Prune":False})
+          new_stack,new_raw,new_model,new_image=service.current_stack(cfg)
+          if new_model!=desired or new_image!=target or (new_stack.get("Env") or [])!=(stack.get("Env") or []):
+              sys.exit("Stack configuration verification failed; manual review required")
+          print("STACK_PATCHED",flush=True)
+          '''
+          result,rc=execute("nas-updater-agent",agent_code,(source,target,sha))
+          if rc!=0 or "STACK_PATCHED" not in result.splitlines():
+              print("Stack change was not confirmed; no retry or rollback.")
+              # Only safe known diagnostic lines; never print arbitrary output/secret data.
+              for line in result.splitlines():
+                  if line.startswith("Private rollback snapshot:") or line.endswith("no deployment") or line in {"Compose semantic comparison failed; no deployment","Unexpected stack volumes/environment structure","Album configuration already exists","Updater allowlist mismatch","Verified target changed","Stack configuration verification failed; manual review required"}:
+                      print(line)
+              sys.exit(1)
+          for line in result.splitlines():
+              if line.startswith("Private rollback snapshot:"): print(line)
+          print("Stack patched: exact image plus read-only DB mount and one environment setting.",flush=True)
+          for _ in range(25):
+              try:
+                  now=inspect("music-tag-filler")
+                  if now["Config"]["Image"]!=target or now["Id"]==old["Id"]:
+                      time.sleep(5); continue
+              except RuntimeError:
+                  time.sleep(5); continue
+              break
+          else:
+              sys.exit("New container not ready; no automatic retry")
+          if mounts(now)!=old_mounts|{(source,"/ma-library",False)}:
+              sys.exit("Mount preservation check failed")
+          before_env=config_env(old)
+          after_env=config_env(now)
+          before_env.pop("APP_VERSION",None)
+          after_env.pop("APP_VERSION",None)
+          if after_env!=dict(before_env,MA_LIBRARY_DB="/ma-library/library.db"):
+              sys.exit("Environment preservation check failed")
+          if now["HostConfig"].get("PortBindings")!=old["HostConfig"].get("PortBindings") or set(now["NetworkSettings"]["Networks"])!=set(old["NetworkSettings"]["Networks"]):
+              sys.exit("Port or network preservation check failed")
+          if inspect("music-assistant")["Id"]!=ma["Id"]:
+              sys.exit("Music Assistant container changed unexpectedly")
+          verify_code = '''
+          import os, json, urllib.request, urllib.error, sqlite3
+          from pathlib import Path
+          from contextlib import closing
+          base="http://127.0.0.1:8000"
+          path=Path(os.environ["MA_LIBRARY_DB"])
+          with closing(sqlite3.connect(path.as_uri()+"?mode=ro",uri=True)) as db:
+              db.execute("PRAGMA query_only=ON")
+              count=db.execute("SELECT COUNT(DISTINCT album_id) FROM album_tracks").fetchone()[0]
+          with urllib.request.urlopen(base+"/",timeout=8) as r:
+              if r.status!=200: raise SystemExit("web not ready")
+          token=os.environ.get("MOBILE_TAG_API_TOKEN","").strip()
+          req=urllib.request.Request(base+"/api/mobile-tags/album-counts",headers={"Authorization":"Bearer "+token} if token else {})
+          try:
+              with urllib.request.urlopen(req,timeout=15) as r:
+                  data=json.load(r)
+              if len(data["counts"])!=count or not data["server_id"]: raise SystemExit("API count mismatch")
+              print(json.dumps({"web":200,"api":200,"albums":count}))
+          except urllib.error.HTTPError as e:
+              if e.code==401 and not token:
+                  print(json.dumps({"web":200,"api":401,"albums":count,"reason":"mobile token not available for authorized test"}))
+              else: raise SystemExit("album count API HTTP "+str(e.code))
+          '''
+          for _ in range(8):
+              output,rc=execute("music-tag-filler",verify_code)
+              if rc==0:
+                  try: verified=json.loads(output)
+                  except ValueError: sys.exit("Unexpected verification response")
+                  print(json.dumps(verified))
+                  break
+              if output.startswith("album count API HTTP "):
+                  print(output)
+                  sys.exit("Album API verification failed")
+              time.sleep(5)
+          else:
+              sys.exit("Web or read-only DB verification failed")
+          print("Existing mounts/env/ports/networks preserved; Music Assistant unchanged.")
+                    PY
