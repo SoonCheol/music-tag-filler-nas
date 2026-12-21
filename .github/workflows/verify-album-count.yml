@@ -1,0 +1,80 @@
+name: Verify Music Assistant album counts (read-only)
+on:
+  workflow_dispatch:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/verify-album-count.yml'
+permissions: {}
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      PORTAINER_API_KEY: ${{ secrets.PORTAINER_API_KEY }}
+    steps:
+      - name: Read album track counts
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, sys, urllib.request, urllib.error
+          base = "https://portainer.homedisk.net/api"
+          key = os.environ["PORTAINER_API_KEY"]
+          if not key:
+              sys.exit("PORTAINER_API_KEY not configured")
+          docker = "/endpoints/7/docker"
+          class NoRedirect(urllib.request.HTTPRedirectHandler):
+              def redirect_request(self, req, fp, code, msg, headers, newurl):
+                  return None
+          opener = urllib.request.build_opener(NoRedirect())
+          def api(method, path, payload=None, raw=False):
+              req = urllib.request.Request(base+path, method=method,
+                  data=json.dumps(payload).encode() if payload is not None else None,
+                  headers={"X-API-Key":key,"Content-Type":"application/json"})
+              try:
+                  with opener.open(req, timeout=30) as res:
+                      data=res.read(2*1024*1024)
+                  return data.decode("utf-8",errors="replace") if raw else json.loads(data)
+              except urllib.error.HTTPError as exc:
+                  sys.exit("Portainer HTTP "+str(exc.code))
+              except urllib.error.URLError:
+                  sys.exit("Portainer connection failed")
+          c=api("GET",docker+"/containers/music-assistant/json")
+          if c.get("Name") != "/music-assistant" or not c["State"]["Running"]:
+              sys.exit("Expected running music-assistant container not found")
+          print("Portainer authenticated; Music Assistant container running",flush=True)
+          code = '''import json, sqlite3
+          from pathlib import Path
+          paths = list(Path("/data").rglob("library.db"))
+          if len(paths) != 1:
+              raise SystemExit("Expected exactly one library.db under /data")
+          con = sqlite3.connect(paths[0].as_uri() + "?mode=ro", uri=True)
+          con.execute("PRAGMA query_only=ON")
+          columns = [r[1] for r in con.execute("PRAGMA table_info(album_tracks)")]
+          print("album_tracks columns:", json.dumps(columns))
+          if not {"album_id", "track_id"}.issubset(columns):
+              raise SystemExit("Required columns not found")
+          row = con.execute("""
+          WITH counts AS (
+              SELECT album_id, COUNT(DISTINCT track_id) AS n
+              FROM album_tracks
+              GROUP BY album_id
+          )
+          SELECT COUNT(*), COALESCE(SUM(n),0), COALESCE(SUM(n=1),0),
+                 COALESCE(SUM(n>=2),0), COALESCE(SUM(n>=3),0),
+                 COALESCE(SUM(n>=5),0), COALESCE(SUM(n>=10),0)
+          FROM counts
+          """).fetchone()
+          print(json.dumps(dict(zip(["albums_with_tracks","album_track_links","one_track","at_least_2","at_least_3","at_least_5","at_least_10"],row))))
+          con.close()'''
+          ident=api("POST",docker+"/containers/music-assistant/exec",
+              {"AttachStdout":True,"AttachStderr":True,"Tty":True,"Cmd":["python","-c",code]})["Id"]
+          if not ident.isalnum():
+              sys.exit("Invalid exec identifier")
+          output=api("POST",docker+"/exec/"+ident+"/start",{"Detach":False,"Tty":True},raw=True).strip()
+          print(output)
+          status=api("GET",docker+"/exec/"+ident+"/json")
+          if status.get("Running") or status.get("ExitCode") != 0:
+              sys.exit("Read-only probe failed")
+          PY
