@@ -242,4 +242,4 @@ jobs:
           else:
               sys.exit("Web or read-only DB verification failed")
           print("Existing mounts/env/ports/networks preserved; Music Assistant unchanged.")
-                    PY
+          PY
