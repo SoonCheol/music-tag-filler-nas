@@ -72,9 +72,14 @@ jobs:
               cols=[r[1] for r in db.execute('PRAGMA table_info("' + table.replace('"','""') + '")')]
               if "album_id" in cols and "track_id" in cols:
                   out["album_track_rows"]=db.execute('SELECT COUNT(*) FROM "'+table.replace('"','""')+'"').fetchone()[0]
-                  out["album_ids"]=[str(r[0]) for r in db.execute('SELECT DISTINCT album_id FROM "'+table.replace('"','""')+'" WHERE album_id IS NOT NULL LIMIT 10000')]
+                  out["album_ids"]=[str(r[0]) for r in db.execute('SELECT DISTINCT album_id FROM "'+table.replace('"','""')+'" WHERE album_id IS NOT NULL')]
                   out["album_id_column_table"]=table
                   break
+          if "albums" in tables:
+              cols=[r[1] for r in db.execute('PRAGMA table_info("albums")')]
+              if "item_id" in cols:
+                  out["ma_album_item_ids"]=[str(r[0]) for r in db.execute('SELECT item_id FROM albums WHERE item_id IS NOT NULL')]
+                  out["ma_album_item_id_sample"]=out["ma_album_item_ids"][:8]
           print(json.dumps(out))
           '''
           ma = json.loads(exec_py("music-assistant", ma_code))
@@ -90,19 +95,24 @@ jobs:
           mf = json.loads(exec_py("music-tag-filler", mf_code))
           count_ids=set(mf["counts"])
           db_ids=set(ma.get("album_ids", []))
+          app_ids=set(ma.get("ma_album_item_ids", []))
           overlap=count_ids & db_ids
+          app_overlap=count_ids & app_ids
           print(json.dumps({
               "result":"read_only_diagnostic",
               "server_id_present":bool(mf.get("server_id")),
               "metafill_album_count_ids":len(count_ids),
               "music_assistant_album_ids_sampled":len(db_ids),
-              "same_id_overlap":len(overlap),
+              "same_id_overlap_with_album_tracks":len(overlap),
+              "ma_album_item_ids":len(app_ids),
+              "same_id_overlap_with_ma_albums_item_id":len(app_overlap),
+              "ma_album_item_id_sample":ma.get("ma_album_item_id_sample"),
               "metafill_only_sample":sorted(count_ids-db_ids)[:12],
               "ma_only_sample":sorted(db_ids-count_ids)[:12],
               "ma_album_id_table":ma.get("album_id_column_table"),
               "ma_album_track_rows":ma.get("album_track_rows"),
               "ma_schema":ma.get("tables")
           }, ensure_ascii=False))
-          if not overlap:
-              sys.exit("No matching album IDs found in sampled database IDs")
+          if not overlap or not app_ids:
+              sys.exit("Could not compare both album_tracks.album_id and albums.item_id")
           PY
