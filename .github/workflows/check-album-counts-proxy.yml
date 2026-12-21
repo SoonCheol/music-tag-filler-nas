@@ -1,0 +1,37 @@
+name: Check MetaFill album-counts proxy route
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/check-album-counts-proxy.yml'
+  workflow_dispatch:
+
+permissions: {}
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    steps:
+      - name: Inspect public response without credentials
+        shell: bash
+        run: |
+          set -euo pipefail
+          headers="$(mktemp)"
+          body="$(mktemp)"
+          trap 'rm -f "$headers" "$body"' EXIT
+          code="$(curl --silent --show-error --max-time 20 --output "$body" --dump-header "$headers" --write-out '%{http_code}' 'https://ma.homedisk.net/api/mobile-tags/album-counts' || true)"
+          location="$(awk 'BEGIN{IGNORECASE=1} /^Location:/ {sub(/^[^:]*:[[:space:]]*/, ""); gsub("\r",""); print; exit}' "$headers")"
+          content_type="$(awk 'BEGIN{IGNORECASE=1} /^Content-Type:/ {sub(/^[^:]*:[[:space:]]*/, ""); gsub("\r",""); print; exit}' "$headers")"
+          printf 'HTTP_STATUS=%s\n' "${code:-request_failed}"
+          printf 'LOCATION=%s\n' "${location:-none}"
+          printf 'CONTENT_TYPE=%s\n' "${content_type:-unknown}"
+          if [ "$code" = "302" ] || [ "$code" = "303" ] || [ "$code" = "307" ] || [ "$code" = "308" ]; then
+            echo 'RESULT=redirect'
+          elif [ "$code" = "401" ] || [ "$code" = "403" ]; then
+            echo 'RESULT=api_auth_response'
+          elif [ "$code" = "200" ]; then
+            echo 'RESULT=unexpected_public_success'
+          else
+            echo 'RESULT=other'
+          fi
