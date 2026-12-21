@@ -1,0 +1,65 @@
+name: Inspect MetaFill proxy and Authelia access rules
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/inspect-metafill-access-rules.yml'
+  workflow_dispatch:
+
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 4
+    env:
+      PORTAINER_API_KEY: ${{ secrets.PORTAINER_API_KEY }}
+    steps:
+      - name: Read-only inspect NPM host and Authelia rules
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, sys, urllib.request
+          key=os.environ.get("PORTAINER_API_KEY","")
+          if not key: sys.exit("PORTAINER_API_KEY unavailable")
+          base="https://portainer.homedisk.net/api"
+          docker="/endpoints/7/docker"
+          def api(method,path,payload=None):
+              req=urllib.request.Request(base+path,method=method,
+                data=json.dumps(payload).encode() if payload is not None else None,
+                headers={"X-API-Key":key,"Content-Type":"application/json"})
+              with urllib.request.urlopen(req,timeout=25) as r: return r.read(4_000_000)
+          def exec_container(name,code):
+              info=json.loads(api("POST",docker+"/containers/"+name+"/exec",{
+                "AttachStdout":True,"AttachStderr":True,"Tty":True,"Cmd":["python","-c",code]}))
+              ident=info["Id"]
+              out=api("POST",docker+"/exec/"+ident+"/start",{"Detach":False,"Tty":True}).decode("utf-8","replace")
+              status=json.loads(api("GET",docker+"/exec/"+ident+"/json"))
+              if status.get("ExitCode")!=0: raise RuntimeError(name+" inspection failed")
+              return out
+          npm_code = r'''
+          import sqlite3,json
+          db=sqlite3.connect("file:/data/database.sqlite?mode=ro",uri=True)
+          db.execute("PRAGMA query_only=ON")
+          rows=db.execute("SELECT id,domain_names,forward_host,forward_port,advanced FROM proxy_host WHERE lower(domain_names) LIKE '%homedisk%'").fetchall()
+          print(json.dumps([{"id":r[0],"domains":json.loads(r[1]),"forward_host":r[2],"forward_port":r[3],"advanced":r[4]} for r in rows],ensure_ascii=False))
+          '''
+          auth_code = r'''
+          import pathlib,yaml,json
+          root=pathlib.Path("/config")
+          files=list(root.glob("*.yml"))+list(root.glob("*.yaml"))
+          out=[]
+          for p in files:
+              try: data=yaml.safe_load(p.read_text()) or {}
+              except Exception: continue
+              ac=data.get("access_control") or {}
+              rules=ac.get("rules") or []
+              if rules:
+                  out.append({"file":p.name,"default_policy":ac.get("default_policy"),
+                    "rules":[{"domain":r.get("domain"),"domains":r.get("domains"),"policy":r.get("policy"),"resources":r.get("resources")} for r in rules]})
+          print(json.dumps(out,ensure_ascii=False))
+          '''
+          print("NPM_PROXY_HOSTS="+exec_container("nginx-proxy-manager",npm_code).strip())
+          print("AUTHELIA_ACCESS_RULES="+exec_container("authelia",auth_code).strip())
+          PY
