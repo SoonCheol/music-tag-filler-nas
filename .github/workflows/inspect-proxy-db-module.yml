@@ -1,0 +1,39 @@
+name: Inspect proxy database module and MetaFill domains
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/inspect-proxy-db-module.yml'
+  workflow_dispatch:
+
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 2
+    env:
+      PORTAINER_API_KEY: ${{ secrets.PORTAINER_API_KEY }}
+    steps:
+      - name: Read-only inspect NPM container capabilities
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,os,urllib.request
+          key=os.environ["PORTAINER_API_KEY"]; base="https://portainer.homedisk.net/api"; docker="/endpoints/7/docker"
+          def api(method,path,payload=None):
+            req=urllib.request.Request(base+path,method=method,data=json.dumps(payload).encode() if payload is not None else None,headers={"X-API-Key":key,"Content-Type":"application/json"})
+            with urllib.request.urlopen(req,timeout=20) as r:return r.read(1000000)
+          code='''set +e
+          echo "BINARIES"; command -v sqlite3; command -v node; node -v
+          echo "MODULES"
+          for p in /app/node_modules/better-sqlite3 /app/node_modules/sqlite3 /opt/node_modules/better-sqlite3 /usr/src/app/node_modules/better-sqlite3; do [ -e "$p" ] && echo "$p"; done
+          echo "FILES"; ls -l /data/database.sqlite
+          '''
+          info=json.loads(api("POST",docker+"/containers/nginx-proxy-manager/exec",{"AttachStdout":True,"AttachStderr":True,"Tty":True,"Cmd":["sh","-c",code]}))
+          ident=info["Id"]; out=api("POST",docker+"/exec/"+ident+"/start",{"Detach":False,"Tty":True}).decode("utf8","replace")
+          status=json.loads(api("GET",docker+"/exec/"+ident+"/json"))
+          print(out)
+          if status.get("ExitCode")!=0: raise SystemExit("inspection failed")
+          PY
