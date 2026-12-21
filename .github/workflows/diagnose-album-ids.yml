@@ -1,0 +1,108 @@
+name: Diagnose Music Assistant album ID matching
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/diagnose-album-ids.yml'
+  workflow_dispatch:
+
+permissions: {}
+concurrency:
+  group: diagnose-ma-album-ids
+  cancel-in-progress: false
+
+jobs:
+  diagnose:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    env:
+      PORTAINER_API_KEY: ${{ secrets.PORTAINER_API_KEY }}
+    steps:
+      - name: Read-only compare MetaFill counts with Music Assistant database IDs
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json, os, sys, urllib.request, urllib.error
+          key = os.environ.get("PORTAINER_API_KEY", "")
+          if not key:
+              sys.exit("PORTAINER_API_KEY secret is unavailable")
+          base = "https://portainer.homedisk.net/api"
+          docker = "/endpoints/7/docker"
+          def api(method, path, payload=None):
+              req = urllib.request.Request(base + path, method=method,
+                  data=json.dumps(payload).encode() if payload is not None else None,
+                  headers={"X-API-Key": key, "Content-Type": "application/json"})
+              with urllib.request.urlopen(req, timeout=30) as r:
+                  raw = r.read(2_000_000)
+              return raw.decode("utf-8", errors="replace") if method == "POST" and path.endswith("/start") else json.loads(raw)
+          def exec_py(container, source):
+              info = api("POST", docker + "/containers/" + container + "/exec", {
+                  "AttachStdout": True, "AttachStderr": True, "Tty": True,
+                  "Cmd": ["python", "-c", source]})
+              ident = info["Id"]
+              if not ident.isalnum():
+                  raise RuntimeError("Invalid Docker exec id")
+              output = api("POST", docker + "/exec/" + ident + "/start",
+                           {"Detach": False, "Tty": True})
+              status = api("GET", docker + "/exec/" + ident + "/json")
+              if status.get("ExitCode") != 0:
+                  raise RuntimeError("Read-only container inspection failed: " + container)
+              return output
+          ma_inspect = api("GET", docker + "/containers/music-assistant/json")
+          mf_inspect = api("GET", docker + "/containers/music-tag-filler/json")
+          if not ma_inspect.get("State", {}).get("Running") or not mf_inspect.get("State", {}).get("Running"):
+              sys.exit("Expected Music Assistant and MetaFill containers must both be running")
+          ma_code = r'''
+          import json, sqlite3
+          from pathlib import Path
+          p=Path("/data")
+          files=list(p.rglob("library.db"))
+          if len(files)!=1: raise SystemExit("Music Assistant library.db is not unique")
+          db=sqlite3.connect(files[0].as_uri()+"?mode=ro",uri=True)
+          db.execute("PRAGMA query_only=ON")
+          tables=[r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")]
+          out={"db_relative_path":str(files[0].parent.relative_to(p)),"tables":{}}
+          for table in tables:
+              cols=[r[1] for r in db.execute('PRAGMA table_info("' + table.replace('"','""') + '")')]
+              if any(c in cols for c in ("album_id","item_id","provider_item_id")) or "album" in table.lower():
+                  out["tables"][table]={"columns":cols}
+          for table in tables:
+              cols=[r[1] for r in db.execute('PRAGMA table_info("' + table.replace('"','""') + '")')]
+              if "album_id" in cols and "track_id" in cols:
+                  out["album_track_rows"]=db.execute('SELECT COUNT(*) FROM "'+table.replace('"','""')+'"').fetchone()[0]
+                  out["album_ids"]=[str(r[0]) for r in db.execute('SELECT DISTINCT album_id FROM "'+table.replace('"','""')+'" WHERE album_id IS NOT NULL LIMIT 10000')]
+                  out["album_id_column_table"]=table
+                  break
+          print(json.dumps(out))
+          '''
+          ma = json.loads(exec_py("music-assistant", ma_code))
+          mf_code = r'''
+          import json, os, urllib.request
+          token=os.environ.get("MOBILE_TAG_API_TOKEN","").strip()
+          req=urllib.request.Request("http://127.0.0.1:8000/api/mobile-tags/album-counts",
+              headers={"Authorization":"Bearer "+token} if token else {})
+          with urllib.request.urlopen(req,timeout=15) as r:
+              data=json.load(r)
+          print(json.dumps({"server_id":data["server_id"],"counts":data["counts"]}))
+          '''
+          mf = json.loads(exec_py("music-tag-filler", mf_code))
+          count_ids=set(mf["counts"])
+          db_ids=set(ma.get("album_ids", []))
+          overlap=count_ids & db_ids
+          print(json.dumps({
+              "result":"read_only_diagnostic",
+              "server_id_present":bool(mf.get("server_id")),
+              "metafill_album_count_ids":len(count_ids),
+              "music_assistant_album_ids_sampled":len(db_ids),
+              "same_id_overlap":len(overlap),
+              "metafill_only_sample":sorted(count_ids-db_ids)[:12],
+              "ma_only_sample":sorted(db_ids-count_ids)[:12],
+              "ma_album_id_table":ma.get("album_id_column_table"),
+              "ma_album_track_rows":ma.get("album_track_rows"),
+              "ma_schema":ma.get("tables")
+          }, ensure_ascii=False))
+          if not overlap:
+              sys.exit("No matching album IDs found in sampled database IDs")
+          PY
