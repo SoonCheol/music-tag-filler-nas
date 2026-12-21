@@ -11,6 +11,7 @@ from starlette.background import BackgroundTask
 import mutagen
 from functools import wraps
 from collections import OrderedDict
+from logging.handlers import RotatingFileHandler
 import io
 import base64
 import binascii
@@ -37,6 +38,28 @@ DATA_ROOT.mkdir(parents=True, exist_ok=True)
 JOBS_FILE = DATA_ROOT / "jobs.json"
 BACKUP_ROOT = DATA_ROOT / "backups"
 BACKUP_ROOT.mkdir(exist_ok=True)
+
+# Bounded diagnostics for mobile tag editing only: 2 MiB + two rotated files.
+_MOBILE_DIAG_LOG = logging.getLogger("metafill.mobile_tag_diagnostics")
+_MOBILE_DIAG_LOG.setLevel(logging.INFO)
+_MOBILE_DIAG_LOG.propagate = False
+if not any(getattr(handler, "baseFilename", None) == str(DATA_ROOT / "mobile-tag-diagnostics.log")
+           for handler in _MOBILE_DIAG_LOG.handlers):
+    try:
+        _MOBILE_DIAG_LOG.addHandler(RotatingFileHandler(
+            DATA_ROOT / "mobile-tag-diagnostics.log", maxBytes=2 * 1024 * 1024,
+            backupCount=2, encoding="utf-8"))
+    except OSError:
+        logging.getLogger("uvicorn.error").warning("mobile_tag_diagnostics_unavailable")
+
+
+def _mobile_diag(event_id, stage, started, status="ok"):
+    if _MOBILE_DIAG_LOG.handlers:
+        _MOBILE_DIAG_LOG.info(json.dumps({
+            "event_id": event_id, "stage": stage,
+            "seconds": round(time.perf_counter() - started, 6), "status": status,
+        }, ensure_ascii=False))
+
 
 musicbrainzngs.set_useragent("music-tag-filler-nas", APP_VERSION[1:], "https://github.com/microhan1/music-tag-filler")
 
@@ -1075,8 +1098,10 @@ def _mobile_settings(request):
     return url, ma_token, provider
 
 
-def _mobile_ma_call(settings, command, args, timeout=20):
+def _mobile_ma_call(settings, command, args, timeout=20, diagnostic_id=None):
     url, token, _ = settings
+    started = time.perf_counter()
+    status = "ok"
     try:
         result = requests.post(url + '/api', json={'message_id': uuid.uuid4().hex,
                                'command': command, 'args': args},
@@ -1086,13 +1111,15 @@ def _mobile_ma_call(settings, command, args, timeout=20):
             raise ValueError('MA HTTP error')
         packet = result.json()
         # MA 2.10.6 returns the command result directly.
-        if packet is None:
-            return None
-        if not isinstance(packet, dict) or packet.get('error') or packet.get('error_code'):
+        if packet is not None and (not isinstance(packet, dict) or packet.get('error') or packet.get('error_code')):
             raise ValueError('MA response error')
         return packet
     except (requests.RequestException, ValueError) as exc:
+        status = "error"
         raise HTTPException(502, 'MA 서버 요청 실패') from exc
+    finally:
+        if diagnostic_id:
+            _mobile_diag(diagnostic_id, "ma:" + command, started, status)
 
 
 def _mobile_selected_mapping(track, payload, settings):
@@ -1119,20 +1146,20 @@ def _mobile_mapping(track, payload, settings):
     return library_uri
 
 
-def _mobile_target(payload, settings):
+def _mobile_target(payload, settings, diagnostic_id=None):
     if payload.provider_instance != settings[2]:
         raise HTTPException(409, '등록된 로컬 공급자가 아닙니다')
     track = _mobile_ma_call(settings, 'music/get_library_item', {
         'media_type': 'track', 'item_id': payload.provider_item_id,
         'provider_instance_id_or_domain': payload.provider_instance,
-    })
+    }, diagnostic_id=diagnostic_id)
     if track is None:
         # Only an explicitly absent library entry may use the exact provider track.
         # Never fall back after a mismatched library mapping or failed MA request.
         track = _mobile_ma_call(settings, 'music/tracks/get', {
             'item_id': payload.provider_item_id,
             'provider_instance_id_or_domain': payload.provider_instance,
-        })
+        }, diagnostic_id=diagnostic_id)
         if (not isinstance(track, dict) or track.get('media_type') != 'track'
                 or track.get('provider') != payload.provider_instance
                 or track.get('item_id') != payload.provider_item_id):
@@ -1163,7 +1190,7 @@ def _mobile_read_locked(target, library_uri):
             'cover_base64': base64.b64encode(info.cover).decode('ascii') if info.cover and len(info.cover) <= MOBILE_COVER_LIMIT else None}
 
 
-def _mobile_do_refresh(payload, settings, target, revision, library_uri):
+def _mobile_do_refresh(payload, settings, target, revision, library_uri, diagnostic_id=None):
     try:
         if storage.revision(target) != revision:
             return {'ma_status': 'pending', 'ma_message': '저장 후 파일이 변경되어 MA 갱신을 중단했습니다'}
@@ -1172,7 +1199,7 @@ def _mobile_do_refresh(payload, settings, target, revision, library_uri):
         current = _mobile_ma_call(settings, 'music/get_library_item', {
             'media_type': 'track', 'item_id': payload.provider_item_id,
             'provider_instance_id_or_domain': payload.provider_instance,
-        })
+        }, diagnostic_id=diagnostic_id)
         _mobile_mapping(current, payload, settings)
         selected = _mobile_selected_mapping(current, payload, settings)
         # A library refresh normally selects the highest-priority provider. Ask for
@@ -1180,7 +1207,7 @@ def _mobile_do_refresh(payload, settings, target, revision, library_uri):
         provider_track = dict(current, provider=payload.provider_instance,
                               item_id=payload.provider_item_id, provider_mappings=[selected])
         fresh = _mobile_ma_call(settings, 'music/refresh_item',
-                                {'media_item': provider_track}, timeout=180)
+                                {'media_item': provider_track}, timeout=180, diagnostic_id=diagnostic_id)
         if (not isinstance(fresh, dict) or fresh.get('provider') != payload.provider_instance
                 or fresh.get('item_id') != payload.provider_item_id or fresh.get('media_type') != 'track'):
             raise HTTPException(409, 'MA가 선택한 원본과 다른 곡을 반환했습니다')
@@ -1190,7 +1217,7 @@ def _mobile_do_refresh(payload, settings, target, revision, library_uri):
         latest = _mobile_ma_call(settings, 'music/get_library_item', {
             'media_type': 'track', 'item_id': payload.provider_item_id,
             'provider_instance_id_or_domain': payload.provider_instance,
-        })
+        }, diagnostic_id=diagnostic_id)
         _mobile_mapping(latest, payload, settings)
         selected = _mobile_selected_mapping(latest, payload, settings)
         if fresh_mapping.get('in_library') is None and selected.get('in_library') is not None:
@@ -1207,7 +1234,7 @@ def _mobile_do_refresh(payload, settings, target, revision, library_uri):
             return {'ma_status': 'pending', 'ma_message': 'MA 갱신 전 파일이 변경되었습니다'}
         result = _mobile_ma_call(settings, 'music/tracks/update', {
             'item_id': library_uri.rsplit('/', 1)[-1], 'update': fresh, 'overwrite': True,
-        }, timeout=180)
+        }, timeout=180, diagnostic_id=diagnostic_id)
         _mobile_mapping(result, payload, settings)
         if not {mapping_key(mapping) for mapping in mappings}.issubset(
                 {mapping_key(mapping) for mapping in result['provider_mappings'] if isinstance(mapping, dict)}):
@@ -1263,11 +1290,17 @@ def mobile_tag_capabilities(request: Request):
 @app.post('/api/mobile-tags/read')
 def mobile_tag_read(payload: MobileTrackRead, request: Request):
     settings = _mobile_settings(request)
+    diagnostic_id = uuid.uuid4().hex[:12]
     try:
-        target, uri = _mobile_target(payload, settings)
+        started = time.perf_counter()
+        target, uri = _mobile_target(payload, settings, diagnostic_id)
+        _mobile_diag(diagnostic_id, "resolve_selected_track", started)
         with storage.OPERATION_LOCK:
             rename_service.check_ready(DATA_ROOT, MUSIC_ROOT)
-            return _mobile_read_locked(target, uri)
+            started = time.perf_counter()
+            result = _mobile_read_locked(target, uri)
+            _mobile_diag(diagnostic_id, "read_file_tags", started)
+            return result
     except (storage.StorageError, OSError, original_tags.UnsupportedFile) as exc:
         raise HTTPException(409, str(exc)) from exc
 
@@ -1275,6 +1308,7 @@ def mobile_tag_read(payload: MobileTrackRead, request: Request):
 @app.post('/api/mobile-tags/save')
 def mobile_tag_save(payload: MobileTrackSave, request: Request):
     settings = _mobile_settings(request)
+    diagnostic_id = uuid.uuid4().hex[:12]
     cover = None
     if payload.cover_base64 is not None:
         try:
@@ -1288,30 +1322,39 @@ def mobile_tag_save(payload: MobileTrackSave, request: Request):
     if not (payload.values or payload.ids or payload.lyrics or cover):
         raise HTTPException(422, '수정 항목이 없습니다')
     try:
-        target, uri = _mobile_target(payload, settings)
+        started = time.perf_counter()
+        target, uri = _mobile_target(payload, settings, diagnostic_id)
+        _mobile_diag(diagnostic_id, "resolve_selected_track", started)
         with storage.OPERATION_LOCK:
             rename_service.check_ready(DATA_ROOT, MUSIC_ROOT)
             target = storage.resolve_music(MUSIC_ROOT, payload.provider_item_id)
             if storage.revision(target) != payload.expected_revision:
                 raise HTTPException(409, '파일이 변경되었습니다. 다시 불러오세요')
+            started = time.perf_counter()
             before = original_tags.read_file(str(target))
+            _mobile_diag(diagnostic_id, "read_before_save", started)
             if payload.lyrics is not None and before.synced:
                 raise HTTPException(409, '동기화 가사가 있는 파일은 가사 편집을 지원하지 않습니다')
+            started = time.perf_counter()
             outcome = storage.save(target, MUSIC_ROOT.resolve(), BACKUP_ROOT, payload.values,
                                    list(payload.values), False, payload.expected_revision,
                                    cover=cover, lyrics=payload.lyrics, rename=False,
                                    ids=original_tags.Ids.from_dict(payload.ids) if payload.ids else None,
                                    replace_lyrics=payload.lyrics is not None, asset_root=DATA_ROOT)
+            _mobile_diag(diagnostic_id, "write_tags_and_backup", started,
+                         "ok" if outcome.get("music_saved") else outcome.get("status", "error"))
             if outcome.get('status') not in ('saved', 'partial', 'skipped') or (outcome.get('status') == 'partial' and not outcome.get('music_saved')):
                 raise HTTPException(409, '원본 파일 저장 실패')
             try:
+                started = time.perf_counter()
                 actual = _mobile_read_locked(target, uri)
                 if any(actual['values'][k] != v for k, v in payload.values.items()):
                     raise storage.StorageError('요청한 태그와 저장 결과가 다릅니다')
+                _mobile_diag(diagnostic_id, "verify_saved_tags", started)
             except (storage.StorageError, OSError, original_tags.UnsupportedFile):
                 return {'file_status': 'partial', 'ma_status': 'pending', 'message': '저장 후 검증에 실패했습니다. 파일을 다시 읽어 확인하세요'}
         return {'file_status': outcome['status'], 'file': actual, 'message': outcome.get('warning'),
-                **_mobile_do_refresh(payload, settings, target, actual['revision'], uri)}
+                **_mobile_do_refresh(payload, settings, target, actual['revision'], uri, diagnostic_id)}
     except (storage.StorageError, OSError, original_tags.UnsupportedFile) as exc:
         raise HTTPException(409, str(exc)) from exc
 
@@ -1320,8 +1363,11 @@ def mobile_tag_save(payload: MobileTrackSave, request: Request):
 def mobile_tag_refresh(payload: MobileTrackRefresh, request: Request):
     settings = _mobile_settings(request)
     try:
-        target, uri = _mobile_target(payload, settings)
-        return _mobile_do_refresh(payload, settings, target, payload.expected_revision, uri)
+        diagnostic_id = uuid.uuid4().hex[:12]
+        started = time.perf_counter()
+        target, uri = _mobile_target(payload, settings, diagnostic_id)
+        _mobile_diag(diagnostic_id, "resolve_selected_track", started)
+        return _mobile_do_refresh(payload, settings, target, payload.expected_revision, uri, diagnostic_id)
     except (storage.StorageError, OSError, original_tags.UnsupportedFile) as exc:
         raise HTTPException(409, str(exc)) from exc
 
