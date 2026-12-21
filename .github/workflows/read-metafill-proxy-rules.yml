@@ -1,0 +1,38 @@
+name: Read NPM MetaFill proxy and Authelia rules
+
+on:
+  push:
+    branches: [master]
+    paths:
+      - '.github/workflows/read-metafill-proxy-rules.yml'
+  workflow_dispatch:
+
+permissions: {}
+jobs:
+  inspect:
+    runs-on: ubuntu-latest
+    timeout-minutes: 3
+    env:
+      PORTAINER_API_KEY: ${{ secrets.PORTAINER_API_KEY }}
+    steps:
+      - name: Read-only inspect current rules
+        shell: bash
+        run: |
+          set -euo pipefail
+          python - <<'PY'
+          import json,os,urllib.request
+          key=os.environ["PORTAINER_API_KEY"]; base="https://portainer.homedisk.net/api"; docker="/endpoints/7/docker"
+          def api(method,path,payload=None):
+            req=urllib.request.Request(base+path,method=method,data=json.dumps(payload).encode() if payload is not None else None,headers={"X-API-Key":key,"Content-Type":"application/json"})
+            with urllib.request.urlopen(req,timeout=25) as r:return r.read(2000000)
+          def exec_cmd(name,cmd):
+            info=json.loads(api("POST",docker+"/containers/"+name+"/exec",{"AttachStdout":True,"AttachStderr":True,"Tty":True,"Cmd":["sh","-c",cmd]}))
+            ident=info["Id"]; out=api("POST",docker+"/exec/"+ident+"/start",{"Detach":False,"Tty":True}).decode("utf8","replace")
+            status=json.loads(api("GET",docker+"/exec/"+ident+"/json"))
+            if status.get("ExitCode")!=0: raise RuntimeError(name+" read failed")
+            return out
+          npm='''node -e 'const DB=require("/app/node_modules/better-sqlite3"); const db=new DB("/data/database.sqlite",{readonly:true,fileMustExist:true}); const rows=db.prepare("SELECT id,domain_names,forward_host,forward_port,advanced,certificate_id FROM proxy_host").all(); console.log(JSON.stringify(rows)); db.close();' '''
+          auth='''for f in /config/configuration.yml /config/configuration.yaml; do if [ -f "$f" ]; then echo "FILE=$f"; grep -n -A80 -B3 "access_control:" "$f"; fi; done'''
+          print("NPM_PROXY_HOSTS="+exec_cmd("nginx-proxy-manager",npm).strip())
+          print("AUTHELIA_ACCESS_RULES="+exec_cmd("authelia",auth).strip())
+          PY
